@@ -111,11 +111,23 @@ def motion_window(seq, kick, strike, win=MOTION_WINDOW):
     return n[idx]
 
 
-def analyse_shot(seq, fps=FPS):
+def _interpolate_ball_xy(ball_xy):
+    arr = np.asarray(ball_xy, dtype=float).copy()
+    valid = ~np.isnan(arr[:, 0])
+    if valid.sum() < 2:
+        return arr
+    t = np.arange(len(arr))
+    for c in range(2):
+        arr[~valid, c] = np.interp(t[~valid], t[valid], arr[valid, c])
+    return arr
+
+
+def analyse_shot(seq, fps=FPS, ball_xy=None, ball_diam_px=None):
     seq = np.asarray(seq, dtype=float)
     T = len(seq)
     if T < 8:
         raise ValueError(f"Need at least 8 frames around the shot (got {T}).")
+    torso_px = float(np.linalg.norm(seq[:, C_SH] - seq[:, C_HIP], axis=-1).mean()) + 1e-9
     n = normalise_3dsp(seq)
     speed = {
         s: np.r_[0, np.linalg.norm(np.diff(n[:, a], axis=0), axis=-1)]
@@ -124,6 +136,34 @@ def analyse_shot(seq, fps=FPS):
     lo, hi = 2, T - 2
     kick = "R" if speed["R"][lo:hi].max() >= speed["L"][lo:hi].max() else "L"
     strike = lo + int(np.argmax(speed[kick][lo:hi]))
+    ball_launch_mps = None
+
+    if ball_xy is not None:
+        b_raw = np.asarray(ball_xy, dtype=float)
+        valid_mask = ~np.isnan(b_raw[:, 0])
+        if valid_mask.sum() >= 3:
+            b_interp = _interpolate_ball_xy(b_raw)
+            ball_spd = np.r_[0.0, np.linalg.norm(np.diff(b_interp, axis=0), axis=-1)]
+            best_score = -1e9
+            for s, ank in [("L", L_ANK), ("R", R_ANK)]:
+                d_ball = np.linalg.norm(seq[:, ank] - b_interp, axis=-1)
+                max_s = speed[s][lo:hi].max()
+                for t in range(lo, hi):
+                    if speed[s][t] < 0.6 * max_s:
+                        continue
+                    post_b = ball_spd[t + 1 : min(T, t + 4)].max() if t + 1 < T else 0.0
+                    pre_b = ball_spd[max(0, t - 3) : t + 1].mean()
+                    score = (
+                        speed[s][t]
+                        + 0.6 * max(0.0, post_b - pre_b) / torso_px
+                        - 0.9 * (d_ball[t] / torso_px)
+                    )
+                    if score > best_score:
+                        best_score, kick, strike = score, s, t
+            if ball_diam_px is not None and ball_diam_px > 4.0 and strike + 1 < T:
+                px_per_m = float(ball_diam_px) / 0.22
+                peak_exit_px = float(ball_spd[strike + 1 : min(T, strike + 5)].max())
+                ball_launch_mps = round(float(np.clip((peak_exit_px * fps) / px_per_m, 2.0, 38.0)), 2)
 
     if kick == "R":
         kh, kk, ka, ph, pk, pa, ash, ael = R_HIP, R_KNEE, R_ANK, L_HIP, L_KNEE, L_ANK, L_SH, L_EL
@@ -149,7 +189,7 @@ def analyse_shot(seq, fps=FPS):
         "stance": round(float(stance[at].mean()), 3),
         "foot_speed": round(float(speed[kick].max() * fps), 2),
     }
-    return {"kick": kick, "strike": strike, "metrics": metrics}
+    return {"kick": kick, "strike": strike, "metrics": metrics, "ball_launch_speed_mps": ball_launch_mps}
 
 
 class FootballAnalyticsPipeline:
@@ -271,20 +311,23 @@ class FootballAnalyticsPipeline:
             )
         return results
 
-    def analyse_shot_frames(self, frames_pil, player="Player", fps=FPS, low_conf=0.3, exclude_pro_id=None):
+    def analyse_shot_frames(self, frames_pil, player="Player", fps=FPS, low_conf=0.3, exclude_pro_id=None, ball_xy=None, ball_diam_px=None):
         frames_pil = [f.convert("RGB") for f in frames_pil]
         if len(frames_pil) < 8:
             raise ValueError(f"Need at least 8 frames around the shot (got {len(frames_pil)}).")
 
+        b_arr = np.asarray(ball_xy, dtype=float) if ball_xy is not None else None
         raw, conf = self.predict_3dsp_crops(frames_pil, tta=True)
         seq = smooth_seq(raw, conf, low_conf=None)
         if len(frames_pil) > 24:
-            quick = analyse_shot(seq, fps=fps)
+            quick = analyse_shot(seq, fps=fps, ball_xy=b_arr, ball_diam_px=ball_diam_px)
             lo = max(0, min(quick["strike"] - 10, len(frames_pil) - 20))
             frames_pil = frames_pil[lo : lo + 20]
             raw, seq, conf = raw[lo : lo + 20], seq[lo : lo + 20], conf[lo : lo + 20]
+            if b_arr is not None:
+                b_arr = b_arr[lo : lo + 20]
 
-        analysis = analyse_shot(seq, fps=fps)
+        analysis = analyse_shot(seq, fps=fps, ball_xy=b_arr, ball_diam_px=ball_diam_px)
         st = analysis["strike"]
         win = conf[max(0, st - 1) : st + 2]
         mean_c = win.mean(0)
@@ -311,6 +354,7 @@ class FootballAnalyticsPipeline:
             "fps": fps,
             "kick": analysis["kick"],
             "strike_frame": int(st),
+            "ball_launch_speed_mps": analysis.get("ball_launch_speed_mps"),
             "metrics": analysis["metrics"],
             "percentiles_vs_200_pros": pct,
             "quality": {"level": level, "unreliable_joints": unreliable, "mean_conf": round(float(mean_c[EXACT].mean()), 3)},
@@ -323,68 +367,145 @@ class FootballAnalyticsPipeline:
             "seq": seq,
             "conf": conf,
             "strike_idx": int(st),
+            "ball_xy": b_arr,
         }
         return payload, artifacts
 
-    def detect_view_mode(self, video_path, sample_frames=12):
+    def detect_view_mode(self, video_path, sample_frames=16):
         cap = cv2.VideoCapture(video_path)
         if not cap.isOpened():
             raise FileNotFoundError(f"Could not open video: {video_path}")
+        total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
         h_frame = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 1080
         dev_idx = int(self.vision_device.split(":")[-1]) if ":" in self.vision_device else 0
-        heights = []
-        for _ in range(sample_frames):
+        step = max(1, total_f // sample_frames) if total_f > sample_frames else 1
+        heights, counts = [], []
+        idx = 0
+        while len(counts) < sample_frames:
             ret, frame_bgr = cap.read()
             if not ret:
                 break
-            res = self.detector.predict(frame_bgr, imgsz=640, classes=[0], conf=0.4, device=dev_idx, verbose=False)[0]
-            if res.boxes is not None and len(res.boxes) > 0:
-                boxes = res.boxes.xyxy.cpu().numpy()
-                heights.extend((boxes[:, 3] - boxes[:, 1]).tolist())
+            if idx % step == 0:
+                res = self.detector.predict(frame_bgr, imgsz=640, classes=[0], conf=0.4, device=dev_idx, verbose=False)[0]
+                if res.boxes is not None and len(res.boxes) > 0:
+                    boxes = res.boxes.xyxy.cpu().numpy()
+                    heights.extend((boxes[:, 3] - boxes[:, 1]).tolist())
+                    counts.append(len(boxes))
+                else:
+                    counts.append(0)
+            idx += 1
         cap.release()
         if not heights:
             return "WIDE_TACTICAL", 0.0
         p75_h = float(np.percentile(heights, 75))
-        if p75_h >= 180.0 or (p75_h / h_frame) >= 0.22:
+        max_h = float(np.max(heights))
+        med_players = float(np.median(counts)) if counts else 0.0
+        if p75_h >= 165.0 or (p75_h / h_frame) >= 0.20 or (med_players <= 4 and (max_h / h_frame) >= 0.24):
             return "BIOMECHANICAL_KICK", round(p75_h, 1)
         return "WIDE_TACTICAL", round(p75_h, 1)
 
     def process_video(self, video_path, player="Player", max_frames=75, keyframe_stride=15):
         mode, p75_h = self.detect_view_mode(video_path)
         if mode == "BIOMECHANICAL_KICK":
-            return self._process_kick_video(video_path, player=player, max_frames=max_frames)
+            return self._process_kick_video(video_path, player=player, max_frames=max(max_frames, 150))
         return self._process_wide_video(video_path, max_frames=max_frames, keyframe_stride=keyframe_stride, p75_height=p75_h)
 
-    def _process_kick_video(self, video_path, player="Player", max_frames=75):
+    def _process_kick_video(self, video_path, player="Player", max_frames=150):
         self.detector.predictor = None
         cap = cv2.VideoCapture(video_path)
         fps_val = cap.get(cv2.CAP_PROP_FPS) or FPS
+        total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
         w_f = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         h_f = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         dev_idx = int(self.vision_device.split(":")[-1]) if ":" in self.vision_device else 0
+        stride = max(1, int(round(fps_val / 30.0))) if fps_val > 35.0 else 1
+        eff_fps = fps_val / stride
 
-        crops_pil = []
-        for _ in range(max_frames):
+        tracks = {}
+        ball_series = []
+        raw_frames = []
+        read_idx = 0
+        while len(raw_frames) < max_frames:
             ret, frame_bgr = cap.read()
             if not ret:
                 break
-            res = self.detector.track(
-                frame_bgr, imgsz=640, persist=True, tracker="botsort.yaml", classes=[0], conf=0.4, device=dev_idx, verbose=False
-            )[0]
-            if res.boxes is None or len(res.boxes) == 0:
+            if read_idx % stride != 0:
+                read_idx += 1
                 continue
-            boxes = res.boxes.xyxy.cpu().numpy()
-            areas = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
-            b = boxes[int(np.argmax(areas))]
+            read_idx += 1
+            f_idx = len(raw_frames)
+            raw_frames.append(frame_bgr)
+
+            res = self.detector.track(
+                frame_bgr, imgsz=640, persist=True, tracker="botsort.yaml", classes=[0, 32], conf=0.20, device=dev_idx, verbose=False
+            )[0]
+            b_center = None
+            b_diam = None
+            if res.boxes is not None and len(res.boxes) > 0:
+                boxes = res.boxes.xyxy.cpu().numpy()
+                clss = res.boxes.cls.cpu().numpy().astype(int)
+                confs = res.boxes.conf.cpu().numpy()
+                ids = res.boxes.id.cpu().numpy().astype(int) if res.boxes.id is not None else np.arange(len(boxes))
+
+                b_mask = clss == 32
+                if b_mask.any():
+                    cand_b = []
+                    for bb, bc in zip(boxes[b_mask], confs[b_mask]):
+                        bbw, bbh = bb[2] - bb[0], bb[3] - bb[1]
+                        if max(bbw, bbh) <= 0.25 * max(w_f, h_f):
+                            cand_b.append((bb, bc, (bbw + bbh) * 0.5))
+                    if cand_b:
+                        bb, _, b_diam = max(cand_b, key=lambda x: x[1])
+                        b_center = np.array([(bb[0] + bb[2]) * 0.5, (bb[1] + bb[3]) * 0.5], dtype=np.float32)
+
+                p_mask = (clss == 0) & (confs >= 0.4)
+                for box, pid in zip(boxes[p_mask], ids[p_mask]):
+                    tracks.setdefault(int(pid), []).append((f_idx, box))
+            ball_series.append((b_center, b_diam))
+        cap.release()
+
+        valid_tracks = {pid: obs for pid, obs in tracks.items() if len(obs) >= 8}
+        if not valid_tracks:
+            raise ValueError("No tracked player found across at least 8 frames in the uploaded clip.")
+
+        def score_track(obs):
+            area_score = float(np.median([(b[2] - b[0]) * (b[3] - b[1]) for _, b in obs]))
+            ball_dists = []
+            for fi, b in obs:
+                bc, _ = ball_series[fi]
+                if bc is not None:
+                    foot = np.array([(b[0] + b[2]) * 0.5, b[3]], dtype=np.float32)
+                    bh = max(float(b[3] - b[1]), 1.0)
+                    ball_dists.append(float(np.linalg.norm(foot - bc)) / bh)
+            prox_bonus = (1.0 / (0.25 + float(np.min(ball_dists)))) if ball_dists else 1.0
+            return area_score * prox_bonus
+
+        best_pid = max(valid_tracks.keys(), key=lambda pid: score_track(valid_tracks[pid]))
+        obs_map = {fi: box for fi, box in valid_tracks[best_pid]}
+        seq_indices = sorted(obs_map.keys())
+
+        crops_pil, ball_rel, ball_diams = [], [], []
+        for fi in seq_indices:
+            frame_bgr = raw_frames[fi]
+            b = obs_map[fi]
             bw, bh = b[2] - b[0], b[3] - b[1]
-            x1 = int(max(0, b[0] - 0.15 * bw))
-            y1 = int(max(0, b[1] - 0.10 * bh))
-            x2 = int(min(w_f, b[2] + 0.15 * bw))
-            y2 = int(min(h_f, b[3] + 0.10 * bh))
+            x1 = int(max(0, b[0] - 0.18 * bw))
+            y1 = int(max(0, b[1] - 0.12 * bh))
+            x2 = int(min(w_f, b[2] + 0.18 * bw))
+            y2 = int(min(h_f, b[3] + 0.12 * bh))
             crop_rgb = cv2.cvtColor(frame_bgr[y1:y2, x1:x2], cv2.COLOR_BGR2RGB)
             crops_pil.append(Image.fromarray(crop_rgb))
-        cap.release()
-        return self.analyse_shot_frames(crops_pil, player=player, fps=fps_val)
+
+            bc, bd = ball_series[fi]
+            if bc is not None:
+                ball_rel.append([float(bc[0] - x1), float(bc[1] - y1)])
+                if bd is not None:
+                    ball_diams.append(float(bd))
+            else:
+                ball_rel.append([np.nan, np.nan])
+
+        med_diam = float(np.median(ball_diams)) if ball_diams else None
+        return self.analyse_shot_frames(crops_pil, player=player, fps=eff_fps, ball_xy=ball_rel, ball_diam_px=med_diam)
 
     @staticmethod
     def get_pitch_tiles(frame):
@@ -640,7 +761,20 @@ class FootballAnalyticsPipeline:
             return bgr
 
         left_bgr = draw_3dsp(user_img, kpts, kick)
-        cv2.putText(left_bgr, f"User ({kick}-foot) | Strike f{st+1}", (10, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2, cv2.LINE_AA)
+        b_traj = artifacts.get("ball_xy")
+        if b_traj is not None:
+            orig_w, orig_h = user_img.size
+            pts_draw = []
+            for pt in np.asarray(b_traj, dtype=float):
+                if not np.isnan(pt[0]):
+                    pts_draw.append((int(pt[0] * 320 / max(orig_w, 1)), int(pt[1] * 420 / max(orig_h, 1))))
+            for p0, p1 in zip(pts_draw[:-1], pts_draw[1:]):
+                cv2.line(left_bgr, p0, p1, (0, 140, 255), 2, cv2.LINE_AA)
+            for idx_b, p_b in enumerate(pts_draw):
+                cv2.circle(left_bgr, p_b, 4 if idx_b == st else 2, (0, 230, 255), -1, cv2.LINE_AA)
+        spd_val = payload.get("ball_launch_speed_mps")
+        sub_lbl = f"User ({kick}-foot) | F{st+1}" + (f" | {spd_val} m/s" if spd_val else "")
+        cv2.putText(left_bgr, sub_lbl, (10, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 255, 255), 2, cv2.LINE_AA)
 
         if twin_img_pil is not None and twin["id"] in self.pro_kps:
             right_bgr = draw_3dsp(twin_img_pil, self.pro_kps[twin["id"]], twin["kick"])
