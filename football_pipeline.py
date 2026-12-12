@@ -246,6 +246,75 @@ def analyse_shot(seq, fps=FPS, ball_xy=None, ball_diam_px=None, ball_full_xy=Non
     return {"kick": kick, "strike": strike, "metrics": metrics, "ball_launch_speed_mps": ball_launch_mps}
 
 
+def _stabilize_leg_chirality(pts: np.ndarray, conf: np.ndarray | None = None) -> np.ndarray:
+    out = pts.copy()
+    T = len(out)
+    if T < 4 or out.ndim != 3 or out.shape[1] < 15:
+        return out
+
+    L_HIP, R_HIP = 9, 10
+    L_KNEE, R_KNEE = 11, 12
+    L_ANK, R_ANK = 13, 14
+
+    dp = np.zeros((T, 2), dtype=np.float64)
+    parent = np.zeros((T, 2), dtype=int)
+
+    for s in (0, 1):
+        lk = out[0, L_KNEE] if s == 0 else out[0, R_KNEE]
+        rk = out[0, R_KNEE] if s == 0 else out[0, L_KNEE]
+        dp[0, s] = 0.25 * (np.linalg.norm(lk - out[0, L_HIP]) + np.linalg.norm(rk - out[0, R_HIP]))
+
+    for t in range(1, T):
+        for s_curr in (0, 1):
+            lk_c = out[t, L_KNEE] if s_curr == 0 else out[t, R_KNEE]
+            la_c = out[t, L_ANK] if s_curr == 0 else out[t, R_ANK]
+            rk_c = out[t, R_KNEE] if s_curr == 0 else out[t, L_KNEE]
+            ra_c = out[t, R_ANK] if s_curr == 0 else out[t, L_ANK]
+            hip_term = 0.25 * (np.linalg.norm(lk_c - out[t, L_HIP]) + np.linalg.norm(rk_c - out[t, R_HIP]))
+
+            best_val = 1e18
+            best_prev = 0
+            for s_prev in (0, 1):
+                lk_p = out[t - 1, L_KNEE] if s_prev == 0 else out[t - 1, R_KNEE]
+                la_p = out[t - 1, L_ANK] if s_prev == 0 else out[t - 1, R_ANK]
+                rk_p = out[t - 1, R_KNEE] if s_prev == 0 else out[t - 1, L_KNEE]
+                ra_p = out[t - 1, R_ANK] if s_prev == 0 else out[t - 1, L_ANK]
+
+                trans = (
+                    np.linalg.norm(lk_c - lk_p)
+                    + 1.6 * np.linalg.norm(la_c - la_p)
+                    + np.linalg.norm(rk_c - rk_p)
+                    + 1.6 * np.linalg.norm(ra_c - ra_p)
+                )
+                val = dp[t - 1, s_prev] + trans + hip_term
+                if val < best_val:
+                    best_val = val
+                    best_prev = s_prev
+            dp[t, s_curr] = best_val
+            parent[t, s_curr] = best_prev
+
+    states = np.zeros(T, dtype=int)
+    states[-1] = int(np.argmin(dp[-1]))
+    for t in range(T - 2, -1, -1):
+        states[t] = parent[t + 1, states[t + 1]]
+
+    ank_sep = np.linalg.norm(out[:, L_ANK] - out[:, R_ANK], axis=1)
+    med_sep = float(np.median(ank_sep))
+    anchor_mask = ank_sep >= med_sep
+    if np.any(anchor_mask):
+        if float(np.mean(states[anchor_mask] == 1)) > 0.5:
+            states = 1 - states
+
+    for t in range(T):
+        if states[t] == 1:
+            out[t, [L_KNEE, R_KNEE]] = out[t, [R_KNEE, L_KNEE]]
+            out[t, [L_ANK, R_ANK]] = out[t, [R_ANK, L_ANK]]
+            if conf is not None and conf.ndim >= 2 and conf.shape[1] >= 15:
+                conf[t, [L_KNEE, R_KNEE]] = conf[t, [R_KNEE, L_KNEE]]
+                conf[t, [L_ANK, R_ANK]] = conf[t, [R_ANK, L_ANK]]
+    return out
+
+
 class FootballAnalyticsPipeline:
     def __init__(
         self,
@@ -1215,6 +1284,7 @@ def finalize_browser_mp4(raw_mp4, out_mp4):
 def _draw_kick_skeleton(pil_im, kpts, kick):
     img = cv2.cvtColor(np.asarray(pil_im.convert('RGB')), cv2.COLOR_RGB2BGR)
     pts = np.asarray(kpts, dtype=float)
+    kpts = _stabilize_leg_chirality(kpts, None)
     if pts.ndim != 2 or pts.shape[0] < 17:
         return img
     g = globals()
