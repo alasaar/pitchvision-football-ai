@@ -1,7 +1,7 @@
-import traceback
 import html
 import inspect
 import os
+import traceback
 from pathlib import Path
 
 import gradio as gr
@@ -10,7 +10,7 @@ import pandas as pd
 import requests
 from PIL import Image
 
-from football_pipeline import METRICS, FootballAnalyticsPipeline
+from football_pipeline import METRICS, FootballAnalyticsPipeline, compute_strike_index
 
 UPSTREAM_REPO = "alasaar/footballer-assistant"
 UPSTREAM_BRANCH = "main"
@@ -188,8 +188,8 @@ HERO_HTML = """
   <div class="pv-pills">
     <span class="pv-pill">YOLO26 + BoT-SORT</span>
     <span class="pv-pill">ViTPose-B 3DSP-17</span>
+    <span class="pv-pill pv-pill-green">Strike Index 0-100</span>
     <span class="pv-pill pv-pill-green">200-Shot Pro Twin L2</span>
-    <span class="pv-pill">105m x 68m Homography</span>
     <span class="pv-pill">Qwen3-VL-8B</span>
   </div>
 </div>
@@ -199,7 +199,7 @@ ROUTER_SPEC_HTML = """
 <div class="pv-spec-box">
   <strong>Automated View-Router Architecture</strong><br>
   &bull; <strong>Wide Tactical Mode</strong> (p75 player height &lt; 180 px): 22-player BoT-SORT tracking, ROI + 6-tile ball detection, 105m x 68m RANSAC pitch radar.<br>
-  &bull; <strong>Biomechanical Kick Mode</strong> (p75 player height &ge; 180 px or &ge; 22% frame): 3DSP-17 soft-argmax + flip TTA, Savitzky-Golay smoothing, 7-frame mirrored Pro Twin retrieval.
+  &bull; <strong>Biomechanical Kick Mode</strong> (p75 player height &ge; 180 px or &ge; 22% frame): 3DSP-17 soft-argmax + flip TTA, Savitzky-Golay smoothing, 7-frame mirrored Pro Twin retrieval, and slow-motion impact replay.
 </div>
 """
 
@@ -216,14 +216,14 @@ IDLE_KPI_HTML = """
     <div class="pv-kpi-sub">Awaiting telemetry input</div>
   </div>
   <div class="pv-kpi">
-    <div class="pv-kpi-label">Benchmark / Carrier</div>
-    <div class="pv-kpi-value">--</div>
-    <div class="pv-kpi-sub">200-shot DB &amp; pitch homography ready</div>
+    <div class="pv-kpi-label">Strike Efficiency Index</div>
+    <div class="pv-kpi-value">-- / 100</div>
+    <div class="pv-kpi-sub">Composite kinematic alignment</div>
   </div>
   <div class="pv-kpi">
-    <div class="pv-kpi-label">Signal Quality</div>
-    <div class="pv-kpi-value">READY</div>
-    <div class="pv-kpi-sub">GPU inference engine online</div>
+    <div class="pv-kpi-label">Closest Pro Twin</div>
+    <div class="pv-kpi-value">--</div>
+    <div class="pv-kpi-sub">200-shot DB &amp; pitch homography ready</div>
   </div>
 </div>
 """
@@ -231,9 +231,10 @@ IDLE_KPI_HTML = """
 API_DOCS_MD = """
 ### Pipeline Telemetry Schema
 
-* **`analysis_mode`** — Automatically routes between `BIOMECHANICAL_KICK` and `WIDE_TACTICAL`.
-* **`metrics` & `percentiles_vs_200_pros`** — 7 biomechanical angles/speeds benchmarked against 200 Premier League shots.
-* **`pro_twins`** — Top 3 ranked professional matches with L2 motion-window distance.
+- **`analysis_mode`** — Automatically routes between `BIOMECHANICAL_KICK` and `WIDE_TACTICAL`.
+- **`strike_efficiency`** — Composite `0-100` biomechanical efficiency score combining pro-percentile alignment, knee-extension whip delta, and plant-leg stability.
+- **`metrics` & `percentiles_vs_200_pros`** — 7 biomechanical angles/speeds benchmarked against 200 Premier League shots.
+- **`pro_twins`** — Top 3 ranked professional matches with camera-aligned 7-frame L2 motion-window distance.
 """
 
 
@@ -260,27 +261,28 @@ def render_kick_kpis(payload: dict) -> str:
     pcts = payload["percentiles_vs_200_pros"]
     in_range_count = sum(1 for v in pcts.values() if 10.0 <= v <= 90.0)
     qual = payload["quality"]
+    eff = payload.get("strike_efficiency") or compute_strike_index(payload.get("metrics", {}), pcts)
     return f"""
     <div class="pv-kpi-grid">
       <div class="pv-kpi">
         <div class="pv-kpi-label">Active Pipeline</div>
         <div class="pv-kpi-value pv-badge-kick">BIOMECHANICAL KICK</div>
-        <div class="pv-kpi-sub">3DSP-17 ViTPose-B + 200-Shot DB</div>
+        <div class="pv-kpi-sub">Tracking: {html.escape(qual['level'].upper())} (conf {qual['mean_conf']})</div>
       </div>
       <div class="pv-kpi">
         <div class="pv-kpi-label">Strike Impact</div>
         <div class="pv-kpi-value">{foot} &middot; F{st_frame}</div>
-        <div class="pv-kpi-sub">Contact timestamp: {st_sec:.2f}s ({payload.get('fps', 25.0):.0f} FPS)</div>
+        <div class="pv-kpi-sub">Contact: {st_sec:.2f}s &middot; Knee Whip +{eff['knee_extension_delta_deg']}&deg;</div>
+      </div>
+      <div class="pv-kpi">
+        <div class="pv-kpi-label">Strike Efficiency Index</div>
+        <div class="pv-kpi-value pv-badge-wide">{eff['strike_index_100']} / 100</div>
+        <div class="pv-kpi-sub">{html.escape(eff['tier'])} ({in_range_count}/7 in pro range)</div>
       </div>
       <div class="pv-kpi">
         <div class="pv-kpi-label">Closest Pro Twin</div>
         <div class="pv-kpi-value">#{html.escape(top_twin['id'])} &middot; L2 {top_twin['distance']}</div>
         <div class="pv-kpi-sub">{html.escape(top_twin['game'])} ({html.escape(top_twin['closeness'])})</div>
-      </div>
-      <div class="pv-kpi">
-        <div class="pv-kpi-label">Pro Benchmark &amp; Quality</div>
-        <div class="pv-kpi-value">{in_range_count}/7 IN PRO RANGE</div>
-        <div class="pv-kpi-sub">Tracking: {html.escape(qual['level'].upper())} (conf {qual['mean_conf']})</div>
       </div>
     </div>
     """
@@ -394,44 +396,67 @@ def build_demo(pipeline: FootballAnalyticsPipeline | None = None) -> gr.Blocks:
             state["pipe"] = FootballAnalyticsPipeline()
         return state["pipe"]
 
-    def run_video_pipeline(video_path: str, player_name: str, max_frames: int):
+    def _handle_exc(exc: Exception):
+        tb = traceback.format_exc()
+        print(tb)
+        tail = " | ".join(tb.strip().splitlines()[-3:])
+        raise gr.Error(f"{type(exc).__name__}: {exc} ({tail})")
+
+    def run_video_pipeline(video_path, player_name: str, max_frames: int):
+        if isinstance(video_path, dict):
+            video_path = video_path.get("video") or video_path.get("path")
         if not video_path:
             raise gr.Error("Upload a video clip or select the broadcast example first.")
-        pipe = get_pipe()
         try:
-            payload, context = pipe.process_video(video_path, player=player_name or "Player", max_frames=int(max_frames))
-        except Exception as exc:
-            raise gr.Error(str(exc))
-        mode = payload.get("analysis_mode", "WIDE_TACTICAL")
+            pipe = get_pipe()
+            payload, context = pipe.process_video(str(video_path), player=player_name or "Player", max_frames=int(max_frames))
+            mode = payload.get("analysis_mode", "WIDE_TACTICAL")
 
-        if mode == "BIOMECHANICAL_KICK":
+            if mode == "BIOMECHANICAL_KICK":
+                report, vis_img = pipe.generate_report(payload, context)
+                m_df, t_df = format_kick_tables(payload, pipe)
+                replay_vid = context.get("replay_video_path") if isinstance(context, dict) else None
+                return render_kick_kpis(payload), vis_img, replay_vid, report, m_df, t_df, payload
+
             report, vis_img = pipe.generate_report(payload, context)
-            m_df, t_df = format_kick_tables(payload, pipe)
-            return render_kick_kpis(payload), vis_img, report, m_df, t_df, payload
-
-        report, vis_img = pipe.generate_report(payload, context)
-        w_df = format_wide_table(payload)
-        empty_twins = pd.DataFrame([{"Notice": "Pro Twin matching applies to close-up kick footage (p75 player height >= 180 px)."}])
-        return render_wide_kpis(payload), vis_img, report, w_df, empty_twins, payload
+            w_df = format_wide_table(payload)
+            empty_twins = pd.DataFrame([{"Notice": "Pro Twin matching applies to close-up kick footage (p75 player height >= 180 px)."}])
+            return render_wide_kpis(payload), vis_img, None, report, w_df, empty_twins, payload
+        except gr.Error:
+            raise
+        except Exception as exc:
+            _handle_exc(exc)
 
     def run_example_shot(shot_name: str, player_name: str):
-        pipe = get_pipe()
-        frames = fetch_example_frames(shot_name)
-        payload, artifacts = pipe.analyse_shot_frames(frames, player=player_name or shot_name)
-        report, vis_img = pipe.generate_report(payload, artifacts)
-        m_df, t_df = format_kick_tables(payload, pipe)
-        return render_kick_kpis(payload), vis_img, report, m_df, t_df, payload
+        try:
+            pipe = get_pipe()
+            frames = fetch_example_frames(shot_name)
+            payload, artifacts = pipe.analyse_shot_frames(frames, player=player_name or shot_name)
+            report, vis_img = pipe.generate_report(payload, artifacts)
+            m_df, t_df = format_kick_tables(payload, pipe)
+            replay_vid = artifacts.get("replay_video_path") if isinstance(artifacts, dict) else None
+            return render_kick_kpis(payload), vis_img, replay_vid, report, m_df, t_df, payload
+        except gr.Error:
+            raise
+        except Exception as exc:
+            _handle_exc(exc)
 
     def run_uploaded_frames(file_objs, player_name: str, fps_val: float):
         if not file_objs or len(file_objs) < 8:
             raise gr.Error("Upload at least 8 consecutive frame images around the shot.")
-        pipe = get_pipe()
-        sorted_files = sorted(file_objs, key=lambda x: os.path.basename(x.name))
-        frames = [Image.open(f.name).convert("RGB") for f in sorted_files]
-        payload, artifacts = pipe.analyse_shot_frames(frames, player=player_name or "Player", fps=float(fps_val))
-        report, vis_img = pipe.generate_report(payload, artifacts)
-        m_df, t_df = format_kick_tables(payload, pipe)
-        return render_kick_kpis(payload), vis_img, report, m_df, t_df, payload
+        try:
+            pipe = get_pipe()
+            sorted_files = sorted(file_objs, key=lambda x: os.path.basename(x.name))
+            frames = [Image.open(f.name).convert("RGB") for f in sorted_files]
+            payload, artifacts = pipe.analyse_shot_frames(frames, player=player_name or "Player", fps=float(fps_val))
+            report, vis_img = pipe.generate_report(payload, artifacts)
+            m_df, t_df = format_kick_tables(payload, pipe)
+            replay_vid = artifacts.get("replay_video_path") if isinstance(artifacts, dict) else None
+            return render_kick_kpis(payload), vis_img, replay_vid, report, m_df, t_df, payload
+        except gr.Error:
+            raise
+        except Exception as exc:
+            _handle_exc(exc)
 
     wide_sample = None
     for cand in ("examples/wide_broadcast_sample.mp4", "121364_0.mp4"):
@@ -442,6 +467,13 @@ def build_demo(pipeline: FootballAnalyticsPipeline | None = None) -> gr.Blocks:
     blocks_kwargs = {"title": "PitchVision AI | Tactical & Biomechanical Analytics"}
     if "css" in inspect.signature(gr.Blocks.__init__).parameters:
         blocks_kwargs["css"] = CUSTOM_CSS
+
+    vid_out_kwargs = {"label": "0.5x Slow-Motion 3DSP Replay + Ball Impact Freeze-Frame"}
+    vid_sig = inspect.signature(gr.Video.__init__).parameters
+    if "autoplay" in vid_sig:
+        vid_out_kwargs["autoplay"] = True
+    if "loop" in vid_sig:
+        vid_out_kwargs["loop"] = True
 
     with gr.Blocks(**blocks_kwargs) as demo:
         gr.HTML(HERO_HTML)
@@ -487,10 +519,14 @@ def build_demo(pipeline: FootballAnalyticsPipeline | None = None) -> gr.Blocks:
 
                 with gr.Row(equal_height=True):
                     with gr.Column(scale=6):
-                        vis_out = gr.Image(
-                            label="3DSP Strike Overlay vs. Pro Twin  |  Broadcast & 2D Pitch Radar",
-                            type="pil",
-                        )
+                        with gr.Tabs():
+                            with gr.Tab("Pro Twin Overlay / Pitch Radar"):
+                                vis_out = gr.Image(
+                                    label="3DSP Strike Overlay vs. Pro Twin  |  Broadcast & 2D Pitch Radar",
+                                    type="pil",
+                                )
+                            with gr.Tab("Slow-Motion 3DSP Replay"):
+                                replay_out = gr.Video(**vid_out_kwargs)
                     with gr.Column(scale=6):
                         report_out = gr.Markdown(
                             value="### Qwen3-VL Coaching & Tactical Report\nRun an analysis to generate a telemetry-grounded coaching or tactical report.",
@@ -513,7 +549,7 @@ def build_demo(pipeline: FootballAnalyticsPipeline | None = None) -> gr.Blocks:
             gr.Markdown(API_DOCS_MD)
             json_out = gr.JSON(label="Structured Pipeline Payload")
 
-        outputs = [kpi_banner, vis_out, report_out, metrics_table, twins_table, json_out]
+        outputs = [kpi_banner, vis_out, replay_out, report_out, metrics_table, twins_table, json_out]
         btn_ex.click(run_example_shot, inputs=[ex_choice, ex_player], outputs=outputs)
         btn_vid.click(run_video_pipeline, inputs=[vid_in, vid_player, vid_frames], outputs=outputs)
         btn_fr.click(run_uploaded_frames, inputs=[frames_in, fr_player, fr_fps], outputs=outputs)

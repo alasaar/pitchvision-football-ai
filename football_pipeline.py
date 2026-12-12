@@ -18,6 +18,9 @@ from transformers import (
     VitPoseForPoseEstimation,
 )
 from ultralytics import YOLO
+import shutil
+import subprocess
+import tempfile
 
 INPUT_W, INPUT_H = 192, 256
 MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
@@ -1120,3 +1123,227 @@ class FootballAnalyticsPipeline:
                 payload, visual_context, twin_img_pil=twin_pil, max_new_tokens=max_new_tokens
             )
         return self.generate_wide_report(payload, visual_context, max_new_tokens=min(max_new_tokens, 500))
+
+
+def compute_strike_index(metrics, percentiles):
+    core_keys = ["backswing_knee", "strike_knee", "plant_knee", "trunk_lean", "balance_arm", "stance", "foot_speed"]
+    devs = [abs(float(percentiles.get(k, 50.0)) - 50.0) / 50.0 for k in core_keys if k in percentiles]
+    alignment_score = max(0.0, 100.0 * (1.0 - float(np.mean(devs)))) if devs else 50.0
+    knee_whip = float(metrics.get("strike_knee", 120.0)) - float(metrics.get("backswing_knee", 75.0))
+    whip_score = float(np.clip((knee_whip / 70.0) * 100.0, 0.0, 100.0))
+    plant_stability = float(np.clip(100.0 - abs(float(metrics.get("plant_knee", 155.0)) - 155.0) * 1.8, 0.0, 100.0))
+    composite = round(0.50 * alignment_score + 0.30 * whip_score + 0.20 * plant_stability, 1)
+    tier = (
+        "Elite Pro Alignment"
+        if composite >= 80.0
+        else ("Match-Ready Mechanics" if composite >= 65.0 else "Developing Technique")
+    )
+    return {
+        "strike_index_100": composite,
+        "tier": tier,
+        "knee_extension_delta_deg": round(knee_whip, 1),
+    }
+
+
+def classify_jerseys_lab(frame_bgr, boxes_xyxy):
+    n = len(boxes_xyxy)
+    if n == 0:
+        return []
+    if n < 3:
+        return ["Team A"] * n
+    feats = []
+    valid_idx = []
+    h_img, w_img = frame_bgr.shape[:2]
+    for i, b in enumerate(boxes_xyxy):
+        x1, y1, x2, y2 = int(max(0, b[0])), int(max(0, b[1])), int(min(w_img, b[2])), int(min(h_img, b[3]))
+        bw, bh = x2 - x1, y2 - y1
+        if bw < 6 or bh < 12:
+            continue
+        tx1 = x1 + int(0.25 * bw)
+        tx2 = x2 - int(0.25 * bw)
+        ty1 = y1 + int(0.18 * bh)
+        ty2 = y1 + int(0.52 * bh)
+        patch = frame_bgr[ty1:ty2, tx1:tx2]
+        if patch.size == 0:
+            continue
+        lab = cv2.cvtColor(patch, cv2.COLOR_BGR2LAB).reshape(-1, 3).astype(np.float32)
+        grass_like = (lab[:, 1] < 122) & (lab[:, 2] > 132)
+        fg = lab[~grass_like] if (~grass_like).sum() >= 8 else lab
+        feats.append(np.median(fg, axis=0))
+        valid_idx.append(i)
+    labels = ["Team A"] * n
+    if len(feats) < 3:
+        return labels
+    data = np.asarray(feats, dtype=np.float32)
+    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 0.5)
+    _, clus, centers = cv2.kmeans(data, 2, None, criteria, 5, cv2.KMEANS_PP_CENTERS)
+    clus = clus.flatten()
+    mapping = {0: "Team A", 1: "Team B"} if centers[0][0] < centers[1][0] else {0: "Team B", 1: "Team A"}
+    for pos, (idx_orig, c_id) in enumerate(zip(valid_idx, clus)):
+        dist_own = float(np.linalg.norm(data[pos] - centers[c_id]))
+        labels[idx_orig] = "GK / Ref" if dist_own > 48.0 else mapping[int(c_id)]
+    return labels
+
+
+def finalize_browser_mp4(raw_mp4, out_mp4):
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin:
+        res = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(raw_mp4),
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                str(out_mp4),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0 and Path(out_mp4).exists() and Path(out_mp4).stat().st_size > 0:
+            Path(raw_mp4).unlink(missing_ok=True)
+            return str(out_mp4)
+    shutil.move(str(raw_mp4), str(out_mp4))
+    return str(out_mp4)
+
+
+def _draw_kick_skeleton(pil_im, kpts, kick):
+    img = cv2.cvtColor(np.asarray(pil_im.convert('RGB')), cv2.COLOR_RGB2BGR)
+    pts = np.asarray(kpts, dtype=float)
+    if pts.ndim != 2 or pts.shape[0] < 17:
+        return img
+    g = globals()
+    c_hip = int(g.get('C_HIP', 0))
+    l_hip = int(g.get('L_HIP', 1))
+    l_knee = int(g.get('L_KNEE', 2))
+    l_ank = int(g.get('L_ANK', 3))
+    r_hip = int(g.get('R_HIP', 4))
+    r_knee = int(g.get('R_KNEE', 5))
+    r_ank = int(g.get('R_ANK', 6))
+    c_sh = int(g.get('C_SH', 8))
+    head = int(g.get('HEAD', g.get('NOSE', 10)))
+    l_sh = int(g.get('L_SH', 11))
+    l_elb = int(g.get('L_ELB', 12))
+    l_wri = int(g.get('L_WRI', 13))
+    r_sh = int(g.get('R_SH', 14))
+    r_elb = int(g.get('R_ELB', 15))
+    r_wri = int(g.get('R_WRI', 16))
+    torso_edges = [
+        (c_hip, c_sh),
+        (c_sh, head),
+        (l_hip, r_hip),
+        (l_sh, r_sh),
+        (l_sh, l_elb),
+        (l_elb, l_wri),
+        (r_sh, r_elb),
+        (r_elb, r_wri),
+    ]
+    left_leg = [(l_hip, l_knee), (l_knee, l_ank)]
+    right_leg = [(r_hip, r_knee), (r_knee, r_ank)]
+    kick_upper = str(kick).upper()
+    l_color = (0, 140, 255) if kick_upper == 'L' else (60, 210, 75)
+    r_color = (0, 140, 255) if kick_upper == 'R' else (60, 210, 75)
+    for edges, color, thick in [(torso_edges, (245, 245, 245), 2), (left_leg, l_color, 3), (right_leg, r_color, 3)]:
+        for i, j in edges:
+            if i < len(pts) and j < len(pts):
+                p1, p2 = pts[i], pts[j]
+                if np.all(np.isfinite(p1)) and np.all(np.isfinite(p2)):
+                    cv2.line(img, (int(round(p1[0])), int(round(p1[1]))), (int(round(p2[0])), int(round(p2[1]))), color, thick, cv2.LINE_AA)
+    for idx in range(min(17, len(pts))):
+        pt = pts[idx]
+        if np.all(np.isfinite(pt)):
+            cv2.circle(img, (int(round(pt[0])), int(round(pt[1]))), 3, (0, 235, 255), -1, cv2.LINE_AA)
+    return img
+
+
+def render_annotated_kick_video(artifacts, payload):
+    frames_pil = artifacts.get("frames_pil") or []
+    seq = artifacts.get("seq")
+    if not frames_pil or seq is None:
+        return None
+    st = int(artifacts.get("strike_idx", len(frames_pil) // 2))
+    kick = payload.get("kick", "R")
+    metrics = payload.get("metrics", {})
+    eff = payload.get("strike_efficiency", {})
+    ball_xy = artifacts.get("ball_xy")
+    out_dir = Path(tempfile.gettempdir()) / "pitchvision_replays"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    raw_path = out_dir / "kick_raw.mp4"
+    final_path = out_dir / "kick_slowmo_replay.mp4"
+    w_out, h_out = 480, 560
+    writer = cv2.VideoWriter(str(raw_path), cv2.VideoWriter_fourcc(*"mp4v"), 12.0, (w_out, h_out))
+    trail = []
+    for t, (pil_im, kpts) in enumerate(zip(frames_pil, seq)):
+        ow, oh = pil_im.size
+        panel = _draw_kick_skeleton(pil_im, kpts, kick)
+        canvas = np.zeros((h_out, w_out, 3), dtype=np.uint8)
+        canvas[:] = (22, 26, 32)
+        resized = cv2.resize(panel, (w_out, 460))
+        canvas[0:460, 0:w_out] = resized
+        if ball_xy is not None and t < len(ball_xy) and not np.isnan(ball_xy[t][0]):
+            bx = int(ball_xy[t][0] * w_out / max(ow, 1))
+            by = int(ball_xy[t][1] * 460.0 / max(oh, 1))
+            if 0 <= bx < w_out and 0 <= by < 460:
+                trail.append((bx, by))
+        for p0, p1 in zip(trail[:-1], trail[1:]):
+            cv2.line(canvas, p0, p1, (0, 140, 255), 3, cv2.LINE_AA)
+        if trail:
+            cv2.circle(canvas, trail[-1], 6, (0, 230, 255), -1, cv2.LINE_AA)
+        cv2.putText(
+            canvas,
+            f"PitchVision 3DSP | Frame {t + 1}/{len(frames_pil)} | {kick}-Foot",
+            (14, 488),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (240, 240, 240),
+            2,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            canvas,
+            f"Knee: {metrics.get('strike_knee', 0)} deg | Lean: {metrics.get('trunk_lean', 0)} deg | Index: {eff.get('strike_index_100', 0)}/100",
+            (14, 518),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            (120, 225, 255),
+            1,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            canvas,
+            f"Tier: {eff.get('tier', 'Analyzed')} | Pro Twin #{payload.get('pro_twins', [{}])[0].get('id', 'N/A')}",
+            (14, 544),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            (130, 255, 160),
+            1,
+            cv2.LINE_AA,
+        )
+        repeats = 12 if t == st else 1
+        if t == st:
+            cv2.rectangle(canvas, (6, 6), (w_out - 6, 454), (0, 220, 255), 4)
+            cv2.putText(canvas, "BALL IMPACT", (14, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 220, 255), 2, cv2.LINE_AA)
+        for _ in range(repeats):
+            writer.write(canvas)
+    writer.release()
+    return finalize_browser_mp4(raw_path, final_path)
+
+
+_orig_analyse_shot_frames = FootballAnalyticsPipeline.analyse_shot_frames
+
+
+def _enhanced_analyse_shot_frames(self, *args, **kwargs):
+    payload, artifacts = _orig_analyse_shot_frames(self, *args, **kwargs)
+    payload["strike_efficiency"] = compute_strike_index(
+        payload.get("metrics", {}), payload.get("percentiles_vs_200_pros", {})
+    )
+    artifacts["replay_video_path"] = render_annotated_kick_video(artifacts, payload)
+    return payload, artifacts
+
+
+FootballAnalyticsPipeline.analyse_shot_frames = _enhanced_analyse_shot_frames
