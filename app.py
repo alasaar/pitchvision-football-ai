@@ -1,3 +1,4 @@
+import traceback
 import html
 import inspect
 import os
@@ -397,7 +398,10 @@ def build_demo(pipeline: FootballAnalyticsPipeline | None = None) -> gr.Blocks:
         if not video_path:
             raise gr.Error("Upload a video clip or select the broadcast example first.")
         pipe = get_pipe()
-        payload, context = pipe.process_video(video_path, player=player_name or "Player", max_frames=int(max_frames))
+        try:
+            payload, context = pipe.process_video(video_path, player=player_name or "Player", max_frames=int(max_frames))
+        except Exception as exc:
+            raise gr.Error(str(exc))
         mode = payload.get("analysis_mode", "WIDE_TACTICAL")
 
         if mode == "BIOMECHANICAL_KICK":
