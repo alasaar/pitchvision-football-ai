@@ -2504,7 +2504,7 @@ def _render_voronoi_tactical_radar(home_pts_m: np.ndarray, away_pts_m: np.ndarra
     return Image.fromarray(radar)
 
 class _FastVLMProcessorProxy:
-    def __init__(self, processor, max_side: int = 640):
+    def __init__(self, processor, max_side: int = 672):
         self._processor = processor
         self._max_side = max_side
 
@@ -2516,7 +2516,36 @@ class _FastVLMProcessorProxy:
         if longest <= self._max_side:
             return im
         scale = self._max_side / float(longest)
-        return im.resize((max(1, int(round(w * scale))), max(1, int(round(h * scale)))), Image.BILINEAR)
+        nw = max(28, int(round((w * scale) / 28.0)) * 28)
+        nh = max(28, int(round((h * scale) / 28.0)) * 28)
+        return im.resize((nw, nh), Image.BILINEAR)
+
+    def _shrink_conversation(self, conversation):
+        if not isinstance(conversation, list):
+            return conversation
+        out = []
+        for msg in conversation:
+            if not isinstance(msg, dict):
+                out.append(msg)
+                continue
+            msg_copy = dict(msg)
+            content = msg_copy.get("content")
+            if isinstance(content, list):
+                new_content = []
+                for item in content:
+                    if isinstance(item, dict) and isinstance(item.get("image"), Image.Image):
+                        item_copy = dict(item)
+                        item_copy["image"] = self._shrink_pil(item_copy["image"])
+                        new_content.append(item_copy)
+                    else:
+                        new_content.append(item)
+                msg_copy["content"] = new_content
+            out.append(msg_copy)
+        return out
+
+    def apply_chat_template(self, conversation, *args, **kwargs):
+        conv_scaled = self._shrink_conversation(conversation)
+        return self._processor.apply_chat_template(conv_scaled, *args, **kwargs)
 
     def __call__(self, *args, **kwargs):
         if "images" in kwargs and kwargs["images"] is not None:
@@ -2536,26 +2565,39 @@ def enable_pipeline_speedups(pipe_obj) -> None:
         torch.backends.cudnn.benchmark = True
         try:
             torch.set_float32_matmul_precision("high")
+            torch.backends.cuda.enable_flash_sdp(True)
+            torch.backends.cuda.enable_mem_efficient_sdp(True)
         except Exception:
             pass
 
     proc = getattr(pipe_obj, "vlm_processor", None)
-    if proc is not None and not isinstance(proc, _FastVLMProcessorProxy):
-        pipe_obj.vlm_processor = _FastVLMProcessorProxy(proc, max_side=640)
+    if proc is not None:
+        raw_proc = proc._processor if isinstance(proc, _FastVLMProcessorProxy) else proc
+        pipe_obj.vlm_processor = _FastVLMProcessorProxy(raw_proc, max_side=672)
 
     vlm = getattr(pipe_obj, "vlm_model", None)
-    if vlm is not None and hasattr(vlm, "generate") and not getattr(vlm, "_pv_gen_capped", False):
-        orig_generate = vlm.generate
+    if vlm is not None and hasattr(vlm, "generate"):
+        if not hasattr(vlm, "_pv_orig_generate"):
+            cur_gen = vlm.generate
+            if getattr(vlm, "_pv_gen_capped", False) and getattr(cur_gen, "__closure__", None):
+                cur_gen = cur_gen.__closure__[0].cell_contents
+            vlm._pv_orig_generate = cur_gen
 
-        def _capped_generate(*args, **kwargs):
-            if "max_new_tokens" in kwargs and kwargs["max_new_tokens"] is not None:
-                kwargs["max_new_tokens"] = min(int(kwargs["max_new_tokens"]), 165)
-            return orig_generate(*args, **kwargs)
+        if not getattr(vlm, "_pv_gen_fullpower", False):
+            base_generate = vlm._pv_orig_generate
 
-        vlm.generate = _capped_generate
-        vlm._pv_gen_capped = True
+            def _fullpower_fast_generate(*args, **kwargs):
+                kwargs.setdefault("use_cache", True)
+                with torch.inference_mode():
+                    if torch.cuda.is_available():
+                        with torch.amp.autocast("cuda", dtype=torch.float16):
+                            return base_generate(*args, **kwargs)
+                    return base_generate(*args, **kwargs)
 
-    if not getattr(pipe_obj, "_pv_speed_v2", False):
+            vlm.generate = _fullpower_fast_generate
+            vlm._pv_gen_fullpower = True
+
+    if not getattr(pipe_obj, "_pv_speed_v4", False):
         base_analyse = type(pipe_obj).analyse_shot_frames
         base_report = type(pipe_obj).generate_report
 
@@ -2572,4 +2614,4 @@ def enable_pipeline_speedups(pipe_obj) -> None:
 
         pipe_obj.analyse_shot_frames = _fast_analyse
         pipe_obj.generate_report = _fast_report
-        pipe_obj._pv_speed_v2 = True
+        pipe_obj._pv_speed_v4 = True
