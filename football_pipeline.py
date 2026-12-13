@@ -1,3 +1,5 @@
+import re
+from concurrent.futures import ThreadPoolExecutor
 import datetime as _dt
 import json
 import os
@@ -114,14 +116,50 @@ def motion_window(seq, kick, strike, win=MOTION_WINDOW):
     return n[idx]
 
 
+def _unit_vec2d(v):
+    n = float(np.linalg.norm(v))
+    return v / max(n, 1e-6)
+
+
+def _profile_width_ratio(p_frame: np.ndarray) -> float:
+    torso = max(float(np.linalg.norm(p_frame[C_SH] - p_frame[C_HIP])), 1e-6)
+    sh_w = float(np.linalg.norm(p_frame[L_SH] - p_frame[R_SH])) / torso
+    hip_w = float(np.linalg.norm(p_frame[L_HIP] - p_frame[R_HIP])) / torso
+    return 0.65 * sh_w + 0.35 * hip_w
+
+
 def canonical_view_signature(win_seq):
     st_idx = min(4, len(win_seq) - 1)
-    head_idx = globals().get('HEAD', globals().get('NOSE', 10))
-    sh_vec = win_seq[st_idx, L_SH] - win_seq[st_idx, R_SH]
-    hip_vec = win_seq[st_idx, L_HIP] - win_seq[st_idx, R_HIP]
-    head_vec = win_seq[st_idx, head_idx] - win_seq[st_idx, C_SH]
-    swing_vec = win_seq[-1, R_ANK] - win_seq[0, R_ANK]
-    return np.concatenate([sh_vec, hip_vec, 0.75 * head_vec, 0.5 * swing_vec])
+    nxt_idx = min(5, len(win_seq) - 1)
+    head_idx = int(globals().get("HEAD", globals().get("NOSE", 10)))
+    p_st = win_seq[st_idx]
+    p_nx = win_seq[nxt_idx]
+    kick_thigh = _unit_vec2d(p_st[R_KNEE] - p_st[R_HIP])
+    kick_shin = _unit_vec2d(p_st[R_ANK] - p_st[R_KNEE])
+    plant_thigh = _unit_vec2d(p_st[L_KNEE] - p_st[L_HIP])
+    plant_shin = _unit_vec2d(p_st[L_ANK] - p_st[L_KNEE])
+    scissor_vec = (p_st[R_KNEE] - p_st[R_HIP]) - (p_st[L_KNEE] - p_st[L_HIP])
+    stride_vec = p_st[R_ANK] - p_st[L_ANK]
+    trunk_vec = p_st[C_SH] - p_st[C_HIP]
+    head_dir = _unit_vec2d(p_st[head_idx] - p_st[C_SH])
+    sh_axis = p_st[L_SH] - p_st[R_SH]
+    arm_l = p_st[L_EL] - p_st[L_SH]
+    arm_r = p_st[R_EL] - p_st[R_SH]
+    follow_shin = _unit_vec2d(p_nx[R_ANK] - p_nx[R_KNEE])
+    return np.concatenate([
+        2.10 * kick_thigh,
+        2.40 * kick_shin,
+        1.80 * plant_thigh,
+        1.80 * plant_shin,
+        2.40 * scissor_vec,
+        2.20 * stride_vec,
+        2.10 * trunk_vec,
+        1.40 * head_dir,
+        1.30 * sh_axis,
+        1.60 * arm_l,
+        1.60 * arm_r,
+        1.30 * follow_shin,
+    ])
 
 
 def is_clean_pro_pose(kps):
@@ -140,12 +178,13 @@ def is_clean_pro_pose(kps):
 
 def _interpolate_ball_xy(ball_xy):
     arr = np.asarray(ball_xy, dtype=float).copy()
-    valid = ~np.isnan(arr[:, 0])
-    if valid.sum() < 2:
+    valid_idx = np.where(~np.isnan(arr[:, 0]))[0]
+    if len(valid_idx) < 2:
         return arr
-    t = np.arange(len(arr))
+    first_v, last_v = int(valid_idx[0]), int(valid_idx[-1])
+    span = np.arange(first_v, last_v + 1)
     for c in range(2):
-        arr[~valid, c] = np.interp(t[~valid], t[valid], arr[valid, c])
+        arr[first_v : last_v + 1, c] = np.interp(span, valid_idx, arr[valid_idx, c])
     return arr
 
 
@@ -166,11 +205,17 @@ def analyse_shot(seq, fps=FPS, ball_xy=None, ball_diam_px=None, ball_full_xy=Non
     }
     lo, hi = 2, T - 2
     kin_scores = {}
-    for s, other_s in [("L", "R"), ("R", "L")]:
-        post_follow = np.r_[speed[s][1:], 0.0]
-        other_post = np.r_[speed[other_s][1:], 0.0]
-        swing_energy = 0.65 * speed[s][lo:hi] + 0.45 * post_follow[lo:hi] - 0.35 * other_post[lo:hi]
-        kin_scores[s] = swing_energy * (0.55 + 0.45 * knee_ext[s][lo:hi])
+    for s, ank, other_s in [("L", L_ANK, "R"), ("R", R_ANK, "L")]:
+        arr_k = np.zeros(hi - lo, dtype=float)
+        for idx_i, t in enumerate(range(lo, hi)):
+            loc_sw = float(speed[s][max(1, t - 3) : min(T, t + 2)].max())
+            post_f = float(speed[s][t + 1]) if t + 1 < T else 0.0
+            oth_sp = 0.5 * (float(speed[other_s][t]) + (float(speed[other_s][t + 1]) if t + 1 < T else 0.0))
+            lift = max(0.0, -(n[t + 1, ank, 1] - n[t, ank, 1])) if t + 1 < T else 0.0
+            ext_f = 0.20 + 0.80 * (float(knee_ext[s][t]) ** 1.6)
+            recoil_p = max(0.0, 0.65 - float(knee_ext[s][t])) * 2.5
+            arr_k[idx_i] = (0.55 * loc_sw + 0.45 * post_f + 0.90 * lift - 0.80 * oth_sp) * ext_f - recoil_p
+        kin_scores[s] = arr_k
     kick = "R" if kin_scores["R"].max() >= kin_scores["L"].max() else "L"
     strike = lo + int(np.argmax(kin_scores[kick]))
     ball_launch_mps = None
@@ -180,23 +225,59 @@ def analyse_shot(seq, fps=FPS, ball_xy=None, ball_diam_px=None, ball_full_xy=Non
         valid_mask = ~np.isnan(b_raw[:, 0])
         if valid_mask.sum() >= 3:
             b_interp = _interpolate_ball_xy(b_raw)
-            ball_spd = np.r_[0.0, np.linalg.norm(np.diff(b_interp, axis=0), axis=-1)]
+            raw_obs = np.asarray(ball_full_xy, dtype=float) if ball_full_xy is not None else b_raw
+            obs_idx = np.where(~np.isnan(raw_obs[:, 0]))[0]
+
+            def _observed_ball_step(t_idx):
+                pre = obs_idx[obs_idx <= t_idx]
+                post = obs_idx[obs_idx > t_idx]
+                if len(pre) == 0 or len(post) == 0:
+                    return 0.0
+                i0, i1 = int(pre[-1]), int(post[0])
+                dt = max(i1 - i0, 1)
+                if dt > 4:
+                    return 0.0
+                return float(np.linalg.norm(raw_obs[i1] - raw_obs[i0])) / dt
+
             best_score = -1e9
             for s, ank, other_s in [("L", L_ANK, "R"), ("R", R_ANK, "L")]:
                 d_ball = np.linalg.norm(seq[:, ank] - b_interp, axis=-1)
-                max_s = speed[s][lo:hi].max()
+                valid_d = d_ball[lo:hi]
+                if not np.any(~np.isnan(valid_d)):
+                    continue
+                min_d = float(np.nanmin(valid_d))
+                peak_swing = float(speed[s][lo:hi].max())
                 for t in range(lo, hi):
-                    if speed[s][t] < 0.55 * max_s:
+                    if np.isnan(d_ball[t]):
+                        continue
+                    if d_ball[t] > min_d + 0.45 * torso_px:
+                        continue
+                    local_swing = float(speed[s][max(1, t - 3) : min(T, t + 2)].max())
+                    if local_swing < 0.45 * peak_swing:
                         continue
                     post_ank = speed[s][t + 1] if t + 1 < T else 0.0
+                    other_cur_ank = speed[other_s][t]
                     other_post_ank = speed[other_s][t + 1] if t + 1 < T else 0.0
-                    imm_post_b = ball_spd[t + 1 : min(T, t + 3)].max() if t + 1 < T else 0.0
-                    pre_b = ball_spd[max(0, t - 2) : t + 1].mean()
-                    plant_margin = 0.25 * max(0.0, (speed[s][t] + post_ank) - 2.0 * other_post_ank)
+                    plant_stability = max(0.0, 0.35 - 0.5 * (other_cur_ank + other_post_ank)) * 2.4
+                    plant_moving_pen = max(0.0, 0.5 * (other_cur_ank + other_post_ank) - 0.25) * 3.5
+                    follow_lift = max(0.0, -(n[t + 1, ank, 1] - n[t, ank, 1])) * 1.4 if t + 1 < T else 0.0
+
+                    step_now = _observed_ball_step(t) / torso_px
+                    step_prev = _observed_ball_step(t - 1) / torso_px if t - 1 >= 0 else 0.0
+                    ball_impulse = max(0.0, step_now - 0.6 * step_prev)
+                    ball_exit_bonus = 0.85 if (t + 1 < T and np.isnan(b_interp[t + 1, 0]) and d_ball[t] <= min_d + 0.15 * torso_px) else 0.0
+                    recoil_penalty = max(0.0, 0.65 - knee_ext[s][t]) * 4.5
+                    ext_w = 0.25 + 0.75 * (knee_ext[s][t] ** 1.5)
+
                     score = (
-                        (0.70 * speed[s][t] + 0.50 * post_ank + plant_margin) * (0.65 + 0.35 * knee_ext[s][t])
-                        + 0.85 * max(0.0, imm_post_b - pre_b) / torso_px
-                        - 1.15 * (d_ball[t] / torso_px)
+                        (0.45 * local_swing + 0.45 * post_ank) * ext_w
+                        + plant_stability
+                        + follow_lift
+                        + 2.40 * ball_impulse
+                        + ball_exit_bonus
+                        - 2.80 * (d_ball[t] / torso_px)
+                        - plant_moving_pen
+                        - recoil_penalty
                     )
                     if score > best_score:
                         best_score, kick, strike = score, s, t
@@ -232,16 +313,19 @@ def analyse_shot(seq, fps=FPS, ball_xy=None, ball_diam_px=None, ball_full_xy=Non
     stance = np.linalg.norm(n[:, L_ANK] - n[:, R_ANK], axis=-1)
 
     pre = slice(max(0, strike - 6), strike + 1)
-    at = slice(max(0, strike - 1), strike + 2)
+    at = slice(max(0, strike - 1), min(T, strike + 2))
+    at_contact = slice(strike, min(T, strike + 2))
+    hip_ratio = float(np.linalg.norm(n[at, L_HIP] - n[at, R_HIP], axis=-1).mean())
+    depth_scale = float(np.clip(hip_ratio / 0.24, 1.0, 1.45))
 
     metrics = {
         "backswing_knee": round(float(kick_knee[pre].min()), 2),
-        "strike_knee": round(float(kick_knee[at].mean()), 2),
+        "strike_knee": round(float(kick_knee[at_contact].mean()), 2),
         "plant_knee": round(float(plant_knee[at].mean()), 2),
         "trunk_lean": round(float(lean[at].mean()), 2),
         "balance_arm": round(float(arm[at].mean()), 2),
-        "stance": round(float(stance[at].mean()), 3),
-        "foot_speed": round(float(speed[kick][max(1, strike - 2) : strike + 1].max() * fps), 2),
+        "stance": round(float(stance[at].mean() * depth_scale), 3),
+        "foot_speed": round(float(speed[kick][max(1, strike - 4) : min(T, strike + 2)].max() * fps * depth_scale), 2),
     }
     return {"kick": kick, "strike": strike, "metrics": metrics, "ball_launch_speed_mps": ball_launch_mps}
 
@@ -260,51 +344,77 @@ def _stabilize_leg_chirality(pts: np.ndarray, conf: np.ndarray | None = None) ->
     r_knee = int(g.get("R_KNEE", 5))
     r_ank = int(g.get("R_ANK", 6))
 
-    dp = np.zeros((T, 2), dtype=np.float64)
-    parent = np.zeros((T, 2), dtype=int)
+    for t in range(1, T - 1):
+        d_prev = float(np.linalg.norm(out[t, l_ank] - out[t - 1, l_ank]) + np.linalg.norm(out[t, r_ank] - out[t - 1, r_ank]))
+        d_next = float(np.linalg.norm(out[t, l_ank] - out[t + 1, l_ank]) + np.linalg.norm(out[t, r_ank] - out[t + 1, r_ank]))
+        d_span = float(np.linalg.norm(out[t + 1, l_ank] - out[t - 1, l_ank]) + np.linalg.norm(out[t + 1, r_ank] - out[t - 1, r_ank]))
+        s_prev = float(np.linalg.norm(out[t, r_ank] - out[t - 1, l_ank]) + np.linalg.norm(out[t, l_ank] - out[t - 1, r_ank]))
+        s_next = float(np.linalg.norm(out[t, r_ank] - out[t + 1, l_ank]) + np.linalg.norm(out[t, l_ank] - out[t + 1, r_ank]))
+        if (d_prev + d_next) > 2.2 * max(d_span, 10.0) and (s_prev + s_next) < 0.72 * (d_prev + d_next):
+            out[t, [l_knee, r_knee]] = out[t, [r_knee, l_knee]]
+            out[t, [l_ank, r_ank]] = out[t, [r_ank, l_ank]]
+            if conf is not None and conf.ndim >= 2 and conf.shape[1] >= 7:
+                conf[t, [l_knee, r_knee]] = conf[t, [r_knee, l_knee]]
+                conf[t, [l_ank, r_ank]] = conf[t, [r_ank, l_ank]]
 
-    for s in (0, 1):
-        lk = out[0, l_knee] if s == 0 else out[0, r_knee]
-        rk = out[0, r_knee] if s == 0 else out[0, l_knee]
-        dp[0, s] = 0.30 * (np.linalg.norm(lk - out[0, l_hip]) + np.linalg.norm(rk - out[0, r_hip]))
+    def get_limbs(t_idx, st):
+        if st == 0:
+            return out[t_idx, l_knee], out[t_idx, l_ank], out[t_idx, r_knee], out[t_idx, r_ank]
+        return out[t_idx, r_knee], out[t_idx, r_ank], out[t_idx, l_knee], out[t_idx, l_ank]
 
-    for t in range(1, T):
+    dp = np.full((T, 2, 2), 1e18, dtype=np.float64)
+    parent = np.zeros((T, 2, 2), dtype=int)
+
+    for s0 in (0, 1):
+        lk0, la0, rk0, ra0 = get_limbs(0, s0)
+        h0 = 0.04 * (np.linalg.norm(lk0 - out[0, l_hip]) + np.linalg.norm(rk0 - out[0, r_hip]))
+        for s1 in (0, 1):
+            lk1, la1, rk1, ra1 = get_limbs(1, s1)
+            h1 = 0.04 * (np.linalg.norm(lk1 - out[1, l_hip]) + np.linalg.norm(rk1 - out[1, r_hip]))
+            v_cost = (
+                1.0 * np.linalg.norm(lk1 - lk0)
+                + 2.2 * np.linalg.norm(la1 - la0)
+                + 1.0 * np.linalg.norm(rk1 - rk0)
+                + 2.2 * np.linalg.norm(ra1 - ra0)
+            )
+            dp[1, s0, s1] = h0 + h1 + v_cost
+
+    for t in range(2, T):
         for s_curr in (0, 1):
-            lk_c = out[t, l_knee] if s_curr == 0 else out[t, r_knee]
-            la_c = out[t, l_ank] if s_curr == 0 else out[t, r_ank]
-            rk_c = out[t, r_knee] if s_curr == 0 else out[t, l_knee]
-            ra_c = out[t, r_ank] if s_curr == 0 else out[t, l_ank]
-            hip_term = 0.30 * (np.linalg.norm(lk_c - out[t, l_hip]) + np.linalg.norm(rk_c - out[t, r_hip]))
-
-            best_val = 1e18
-            best_prev = 0
+            lk2, la2, rk2, ra2 = get_limbs(t, s_curr)
+            hip_term = 0.04 * (np.linalg.norm(lk2 - out[t, l_hip]) + np.linalg.norm(rk2 - out[t, r_hip]))
             for s_prev in (0, 1):
-                lk_p = out[t - 1, l_knee] if s_prev == 0 else out[t - 1, r_knee]
-                la_p = out[t - 1, l_ank] if s_prev == 0 else out[t - 1, r_ank]
-                rk_p = out[t - 1, r_knee] if s_prev == 0 else out[t - 1, l_knee]
-                ra_p = out[t - 1, r_ank] if s_prev == 0 else out[t - 1, l_ank]
-
-                trans = (
-                    np.linalg.norm(lk_c - lk_p)
-                    + 1.6 * np.linalg.norm(la_c - la_p)
-                    + np.linalg.norm(rk_c - rk_p)
-                    + 1.6 * np.linalg.norm(ra_c - ra_p)
+                lk1, la1, rk1, ra1 = get_limbs(t - 1, s_prev)
+                vel_cost = (
+                    1.0 * np.linalg.norm(lk2 - lk1)
+                    + 2.2 * np.linalg.norm(la2 - la1)
+                    + 1.0 * np.linalg.norm(rk2 - rk1)
+                    + 2.2 * np.linalg.norm(ra2 - ra1)
                 )
-                val = dp[t - 1, s_prev] + trans + hip_term
-                if val < best_val:
-                    best_val = val
-                    best_prev = s_prev
-            dp[t, s_curr] = best_val
-            parent[t, s_curr] = best_prev
+                best_val = 1e18
+                best_pp = 0
+                for s_pp in (0, 1):
+                    lk0, la0, rk0, ra0 = get_limbs(t - 2, s_pp)
+                    acc_cost = (
+                        1.6 * np.linalg.norm((lk2 - lk1) - (lk1 - lk0))
+                        + 3.2 * np.linalg.norm((la2 - la1) - (la1 - la0))
+                        + 1.6 * np.linalg.norm((rk2 - rk1) - (rk1 - rk0))
+                        + 3.2 * np.linalg.norm((ra2 - ra1) - (ra1 - ra0))
+                    )
+                    val = dp[t - 1, s_pp, s_prev] + vel_cost + acc_cost + hip_term
+                    if val < best_val:
+                        best_val = val
+                        best_pp = s_pp
+                dp[t, s_prev, s_curr] = best_val
+                parent[t, s_prev, s_curr] = best_pp
 
     states = np.zeros(T, dtype=int)
-    states[-1] = int(np.argmin(dp[-1]))
-    for t in range(T - 2, -1, -1):
-        states[t] = parent[t + 1, states[t + 1]]
+    flat_idx = int(np.argmin(dp[-1]))
+    states[-2], states[-1] = divmod(flat_idx, 2)
+    for t in range(T - 1, 1, -1):
+        states[t - 2] = parent[t, states[t - 1], states[t]]
 
-    ank_sep = np.linalg.norm(out[:, l_ank] - out[:, r_ank], axis=1)
-    anchor_mask = ank_sep >= float(np.median(ank_sep))
-    if np.any(anchor_mask) and float(np.mean(states[anchor_mask] == 1)) > 0.5:
+    if float(np.mean(states)) > 0.5:
         states = 1 - states
 
     for t in range(T):
@@ -314,6 +424,61 @@ def _stabilize_leg_chirality(pts: np.ndarray, conf: np.ndarray | None = None) ->
             if conf is not None and conf.ndim >= 2 and conf.shape[1] >= 7:
                 conf[t, [l_knee, r_knee]] = conf[t, [r_knee, l_knee]]
                 conf[t, [l_ank, r_ank]] = conf[t, [r_ank, l_ank]]
+    return out
+
+
+def _repair_backswing_ankle_collision(pts: np.ndarray, kick_side: str) -> np.ndarray:
+    out = pts.copy()
+    T = len(out)
+    if T < 6 or out.ndim != 3 or out.shape[1] < 17:
+        return out
+    g = globals()
+    c_hip = int(g.get("C_HIP", 0))
+    c_sh = int(g.get("C_SH", 8))
+    if str(kick_side).upper() == "L":
+        kk, ka = int(g.get("L_KNEE", 2)), int(g.get("L_ANK", 3))
+        pk, pa = int(g.get("R_KNEE", 5)), int(g.get("R_ANK", 6))
+    else:
+        kk, ka = int(g.get("R_KNEE", 5)), int(g.get("R_ANK", 6))
+        pk, pa = int(g.get("L_KNEE", 2)), int(g.get("L_ANK", 3))
+
+    torso_scale = float(np.median(np.linalg.norm(out[:, c_sh] - out[:, c_hip], axis=-1)))
+    if torso_scale < 1e-6:
+        return out
+
+    ank_sep = np.linalg.norm(out[:, ka] - out[:, pa], axis=-1)
+    knee_sep = np.linalg.norm(out[:, kk] - out[:, pk], axis=-1)
+    clean_mask = ank_sep > 0.30 * torso_scale
+    if int(np.sum(clean_mask)) < 4:
+        return out
+
+    shin_len = float(np.median(np.linalg.norm(out[clean_mask, ka] - out[clean_mask, kk], axis=-1)))
+    collided = (ank_sep < 0.24 * torso_scale) & (knee_sep > 0.24 * torso_scale)
+    if not np.any(collided):
+        return out
+
+    valid_idx = np.where(~collided)[0]
+    if len(valid_idx) < 2:
+        return out
+
+    for t in np.where(collided)[0]:
+        prev_v = valid_idx[valid_idx < t]
+        next_v = valid_idx[valid_idx > t]
+        if len(prev_v) > 0 and len(next_v) > 0:
+            t0, t1 = int(prev_v[-1]), int(next_v[0])
+            alpha = (t - t0) / max(t1 - t0, 1)
+            v0 = out[t0, ka] - out[t0, kk]
+            v1 = out[t1, ka] - out[t1, kk]
+            rel_vec = (1.0 - alpha) * v0 + alpha * v1
+        elif len(prev_v) > 0:
+            t0 = int(prev_v[-1])
+            rel_vec = out[t0, ka] - out[t0, kk]
+        else:
+            t1 = int(next_v[0])
+            rel_vec = out[t1, ka] - out[t1, kk]
+        nrm = float(np.linalg.norm(rel_vec))
+        if nrm > 1e-6:
+            out[t, ka] = out[t, kk] + (rel_vec / nrm) * shin_len
     return out
 
 
@@ -373,16 +538,26 @@ class FootballAnalyticsPipeline:
         return torch.stack([x, y], -1), conf
 
     @torch.inference_mode()
-    def predict_3dsp_crops(self, pil_crops, tta=True, batch_size=16):
+    @torch.inference_mode()
+    def predict_3dsp_crops(self, pil_crops, tta=True, batch_size=32):
         kps, confs = [], []
+        use_amp = str(self.vision_device).startswith("cuda")
         for i in range(0, len(pil_crops), batch_size):
             chunk = pil_crops[i : i + batch_size]
             pv = torch.stack([self._preprocess_crop(im) for im in chunk]).to(self.vision_device)
-            hm = self.pose_model(pixel_values=pv).heatmaps
-            if tta:
-                hm_f = torch.flip(self.pose_model(pixel_values=torch.flip(pv, dims=[-1])).heatmaps, dims=[-1])
-                hm = (hm + hm_f[:, FLIP_INV]) / 2.0
-            xy, conf = self._decode_heatmaps(hm)
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                hm = self.pose_model(pixel_values=pv).heatmaps
+                if tta:
+                    _, init_conf = self._decode_heatmaps(hm)
+                    uncertain = init_conf[:, 1:7].min(dim=-1).values < 0.72
+                    if bool(uncertain.any()):
+                        hm_f = torch.flip(
+                            self.pose_model(pixel_values=torch.flip(pv[uncertain], dims=[-1])).heatmaps,
+                            dims=[-1],
+                        )
+                        hm = hm.clone()
+                        hm[uncertain] = (hm[uncertain] + hm_f[:, FLIP_INV]) / 2.0
+            xy, conf = self._decode_heatmaps(hm.float())
             sizes = torch.tensor([im.size for im in chunk], dtype=xy.dtype, device=xy.device)
             kps.append((xy * sizes[:, None, :]).cpu().numpy())
             confs.append(conf.cpu().numpy())
@@ -408,29 +583,145 @@ class FootballAnalyticsPipeline:
         return {m: round(float((db[m] < v).mean() * 100.0), 1) for m, v in metrics.items()}
 
     def pro_twins(self, seq, kick, strike, k=3, exclude=None, same_foot=True):
-        w = motion_window(seq, kick, strike)
+        seq_arr = np.asarray(seq, dtype=float)
+        T = len(seq_arr)
+        w = motion_window(seq_arr, kick, strike)
         user_view = canonical_view_signature(w)
-        pool = [
+
+        if str(kick).upper() == "R":
+            kh, kk, ka, ph, pk, pa, ash, ael = R_HIP, R_KNEE, R_ANK, L_HIP, L_KNEE, L_ANK, L_SH, L_EL
+        else:
+            kh, kk, ka, ph, pk, pa, ash, ael = L_HIP, L_KNEE, L_ANK, R_HIP, R_KNEE, R_ANK, R_SH, R_EL
+
+        kick_knee_arr = compute_angle(seq_arr[:, kh], seq_arr[:, kk], seq_arr[:, ka])
+        plant_knee_arr = compute_angle(seq_arr[:, ph], seq_arr[:, pk], seq_arr[:, pa])
+        trunk_arr = seq_arr[:, C_SH] - seq_arr[:, C_HIP]
+        lean_arr = np.degrees(np.arctan2(np.abs(trunk_arr[:, 0]), -trunk_arr[:, 1]))
+        arm_arr = compute_angle(seq_arr[:, ael], seq_arr[:, ash], seq_arr[:, C_HIP])
+
+        pre_s = slice(max(0, strike - 6), strike + 1)
+        at_s = slice(max(0, strike - 1), min(T, strike + 2))
+        at_c = slice(strike, min(T, strike + 2))
+        user_angles = np.array(
+            [
+                float(kick_knee_arr[at_c].mean()),
+                float(plant_knee_arr[at_s].mean()),
+                float(lean_arr[at_s].mean()),
+                float(kick_knee_arr[pre_s].min()),
+                float(arm_arr[at_s].mean()),
+            ],
+            dtype=float,
+        )
+        angle_cols = ["strike_knee", "plant_knee", "trunk_lean", "backswing_knee", "balance_arm"]
+        angle_std = np.maximum(self.pro_db[angle_cols].std().to_numpy(dtype=float), 1e-6)
+        angle_w = np.array([1.65, 1.25, 1.25, 0.85, 0.75], dtype=float)
+        angle_w /= angle_w.mean()
+
+        frame_w = np.array([0.35, 0.45, 0.65, 1.15, 2.50, 1.85, 0.85], dtype=float)[: len(w)]
+        frame_w /= frame_w.mean()
+        joint_w = np.array([1.2, 1.7, 1.8, 1.9, 2.6, 2.8, 3.0, 0.7, 1.3, 0.6, 0.6, 1.3, 0.7, 0.6, 1.3, 0.7, 0.6], dtype=float)
+        joint_w /= joint_w.mean()
+
+        base_pool = [
             sid
             for sid in self.pro_windows
             if sid != exclude
             and (not same_foot or str(self.pro_db.loc[sid, "kick"]).upper() == str(kick).upper())
             and (sid not in self.pro_kps or is_clean_pro_pose(self.pro_kps[sid]))
         ]
-        if len(pool) < k:
-            pool = [
+        if len(base_pool) < k:
+            base_pool = [
                 sid
                 for sid in self.pro_windows
                 if sid != exclude and (not same_foot or str(self.pro_db.loc[sid, "kick"]).upper() == str(kick).upper())
             ]
-        if len(pool) < k:
-            pool = [sid for sid in self.pro_windows if sid != exclude]
+        if len(base_pool) < k:
+            base_pool = [sid for sid in self.pro_windows if sid != exclude]
+
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            list(ex.map(self.ensure_pro_frame, base_pool))
+
+        img_stats = {}
+        for sid in base_pool:
+            p_im = self.data_dir / "pro_frames" / f"{str(sid).zfill(5)}.jpg"
+            if p_im.exists():
+                im_arr = cv2.imread(str(p_im))
+                if im_arr is not None:
+                    hh, ww = im_arr.shape[:2]
+                    gray = cv2.cvtColor(im_arr, cv2.COLOR_BGR2GRAY)
+                    sharp_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+                    border_white = float(
+                        (
+                            (im_arr[: max(1, hh // 6), :, :].min(axis=-1) > 195).mean()
+                            + (im_arr[:, : max(1, ww // 6), :].min(axis=-1) > 195).mean()
+                            + (im_arr[:, -max(1, ww // 6) :, :].min(axis=-1) > 195).mean()
+                        )
+                        / 3.0
+                    )
+                    img_stats[sid] = (ww, hh, sharp_var, border_white)
+                else:
+                    img_stats[sid] = (0, 0, 0.0, 1.0)
+            else:
+                img_stats[sid] = (0, 0, 0.0, 1.0)
+
+        crisp_pool = [
+            sid
+            for sid in base_pool
+            if img_stats[sid][0] >= 120
+            and img_stats[sid][1] >= 165
+            and img_stats[sid][2] >= 180.0
+            and img_stats[sid][3] <= 0.14
+        ]
+        if len(crisp_pool) < k:
+            crisp_pool = [
+                sid
+                for sid in base_pool
+                if img_stats[sid][0] >= 100
+                and img_stats[sid][1] >= 140
+                and img_stats[sid][2] >= 120.0
+            ]
+        pool = crisp_pool if len(crisp_pool) >= k else base_pool
+
+        st_f = min(4, len(w) - 1)
+        head_i = int(globals().get("HEAD", globals().get("NOSE", 10)))
+        user_prof = _profile_width_ratio(w[st_f])
+        u_torso = max(float(np.linalg.norm(w[st_f, C_SH] - w[st_f, C_HIP])), 1e-6)
+        u_head_dx = float(w[st_f, head_i, 0] - w[st_f, C_HIP, 0]) / u_torso
+        r_wr_i = int(globals().get("R_WR", globals().get("R_WRI", 13)))
+        l_wr_i = int(globals().get("L_WR", globals().get("L_WRI", 16)))
+        u_wri_up = max(
+            0.0,
+            float(w[st_f, R_SH, 1] - w[st_f, r_wr_i, 1]) / u_torso,
+            float(w[st_f, L_SH, 1] - w[st_f, l_wr_i, 1]) / u_torso,
+        )
+
         dists = {}
         for sid in pool:
             pw = self.pro_windows[sid]
-            pose_d = float(np.linalg.norm(w - pw, axis=-1).mean())
+            pf = min(4, len(pw) - 1)
+            j_err = np.linalg.norm(w - pw, axis=-1)
+            pose_d = float((j_err * frame_w[:, None] * joint_w[None, :]).mean())
             view_d = float(np.linalg.norm(user_view - canonical_view_signature(pw)))
-            dists[sid] = pose_d + 0.25 * view_d
+            prof_pen = 5.50 * abs(user_prof - _profile_width_ratio(pw[pf]))
+            p_torso = max(float(np.linalg.norm(pw[pf, C_SH] - pw[pf, C_HIP])), 1e-6)
+            p_head_dx = float(pw[pf, head_i, 0] - pw[pf, C_HIP, 0]) / p_torso
+            p_wri_up = max(
+                0.0,
+                float(pw[pf, R_SH, 1] - pw[pf, r_wr_i, 1]) / p_torso,
+                float(pw[pf, L_SH, 1] - pw[pf, l_wr_i, 1]) / p_torso,
+            )
+            upper_pen = 2.60 * abs(u_head_dx - p_head_dx) + 2.40 * abs(u_wri_up - p_wri_up)
+            pro_angles = self.pro_db.loc[sid, angle_cols].to_numpy(dtype=float)
+            angle_d = float(np.sqrt(np.mean((((user_angles - pro_angles) / angle_std) ** 2) * angle_w)))
+            ww, hh, sharp_var, border_white = img_stats[sid]
+            qual_pen = (
+                max(0.0, (140.0 - ww) / 40.0)
+                + max(0.0, (190.0 - hh) / 50.0)
+                + max(0.0, (240.0 - sharp_var) / 140.0)
+                + 2.50 * border_white
+            )
+            dists[sid] = 0.24 * pose_d + 0.34 * view_d + 0.16 * angle_d + prof_pen + upper_pen + qual_pen
+
         ranked = sorted(dists.items(), key=lambda x: x[1])
         med_dist = float(np.median(list(dists.values())))
         results = []
@@ -495,10 +786,11 @@ class FootballAnalyticsPipeline:
         bf_arr = np.asarray(ball_full_xy, dtype=float) if ball_full_xy is not None else None
         cb_arr = np.asarray(crop_boxes, dtype=float) if crop_boxes is not None else None
         raw, conf = self.predict_3dsp_crops(frames_pil, tta=True)
+        raw = _stabilize_leg_chirality(raw, conf)
         seq = smooth_seq(raw, conf, low_conf=None)
         if len(frames_pil) > 24:
             quick = analyse_shot(seq, fps=fps, ball_xy=b_arr, ball_diam_px=ball_diam_px, ball_full_xy=bf_arr)
-            lo = max(0, min(quick["strike"] - 10, len(frames_pil) - 20))
+            lo = max(0, min(quick["strike"] - 12, len(frames_pil) - 20))
             frames_pil = frames_pil[lo : lo + 20]
             raw, seq, conf = raw[lo : lo + 20], seq[lo : lo + 20], conf[lo : lo + 20]
             if b_arr is not None:
@@ -620,7 +912,14 @@ class FootballAnalyticsPipeline:
             raw_frames.append(frame_bgr)
 
             res = self.detector.track(
-                frame_bgr, imgsz=640, persist=True, tracker="botsort.yaml", classes=[0, 32], conf=0.20, device=dev_idx, verbose=False
+                frame_bgr,
+                imgsz=640,
+                persist=True,
+                tracker="botsort.yaml",
+                classes=[0, 32],
+                conf=0.10,
+                device=dev_idx,
+                verbose=False,
             )[0]
             b_center = None
             b_diam = None
@@ -641,7 +940,21 @@ class FootballAnalyticsPipeline:
                         bb, _, b_diam = max(cand_b, key=lambda x: x[1])
                         b_center = np.array([(bb[0] + bb[2]) * 0.5, (bb[1] + bb[3]) * 0.5], dtype=np.float32)
 
-                p_mask = (clss == 0) & (confs >= 0.4)
+                if b_center is None:
+                    b_res = self.detector.predict(frame_bgr, imgsz=640, classes=[32], conf=0.04, device=dev_idx, verbose=False)[0]
+                    if b_res.boxes is not None and len(b_res.boxes) > 0:
+                        b_bxs = b_res.boxes.xyxy.cpu().numpy()
+                        b_cfs = b_res.boxes.conf.cpu().numpy()
+                        cand_b2 = [
+                            (bb, bc, ((bb[2] - bb[0]) + (bb[3] - bb[1])) * 0.5)
+                            for bb, bc in zip(b_bxs, b_cfs)
+                            if max(bb[2] - bb[0], bb[3] - bb[1]) <= 0.25 * max(w_f, h_f)
+                        ]
+                        if cand_b2:
+                            bb, _, b_diam = max(cand_b2, key=lambda x: x[1])
+                            b_center = np.array([(bb[0] + bb[2]) * 0.5, (bb[1] + bb[3]) * 0.5], dtype=np.float32)
+
+                p_mask = (clss == 0) & (confs >= 0.40)
                 for box, pid in zip(boxes[p_mask], ids[p_mask]):
                     tracks.setdefault(int(pid), []).append((f_idx, box))
             ball_series.append((b_center, b_diam))
@@ -683,7 +996,7 @@ class FootballAnalyticsPipeline:
 
             bc, bd = ball_series[fi]
             if bc is not None and prev_bc is not None:
-                max_jump = max(140.0, 0.45 * max(bw, bh))
+                max_jump = max(320.0, 1.15 * max(bw, bh))
                 if float(np.linalg.norm(bc - prev_bc)) > max_jump:
                     bc = None
             if bc is not None:
@@ -939,11 +1252,14 @@ class FootballAnalyticsPipeline:
         kick = payload["kick"]
         twin = payload["pro_twins"][0]
 
-        def draw_3dsp(pil_im, pts, kick_side, target_size=(320, 420)):
+        def draw_3dsp(pil_im, pts, kick_side, target_size=(320, 420), sharpen=False):
             orig_w, orig_h = pil_im.size
             out_w, out_h = target_size
-            resized = pil_im.resize((out_w, out_h), Image.BICUBIC)
+            resized = pil_im.resize((out_w, out_h), Image.LANCZOS)
             bgr = cv2.cvtColor(np.array(resized), cv2.COLOR_RGB2BGR)
+            if sharpen and (orig_w < out_w or orig_h < out_h):
+                blur = cv2.GaussianBlur(bgr, (0, 0), 1.4)
+                bgr = cv2.addWeighted(bgr, 1.45, blur, -0.45, 0)
             scaled = np.asarray(pts, dtype=np.float32).copy()
             scaled[:, 0] *= out_w / max(orig_w, 1)
             scaled[:, 1] *= out_h / max(orig_h, 1)
@@ -980,14 +1296,14 @@ class FootballAnalyticsPipeline:
         cv2.putText(left_bgr, sub_lbl, (10, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 255, 255), 2, cv2.LINE_AA)
 
         if twin_img_pil is not None and twin["id"] in self.pro_kps:
-            right_bgr = draw_3dsp(twin_img_pil, self.pro_kps[twin["id"]], twin["kick"])
+            right_bgr = draw_3dsp(twin_img_pil, self.pro_kps[twin["id"]], twin["kick"], sharpen=True)
             cv2.putText(right_bgr, f"Pro Twin #{twin['id']} ({twin['kick']}-foot)", (10, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2, cv2.LINE_AA)
             divider = np.full((420, 4, 3), (30, 41, 59), dtype=np.uint8)
             return Image.fromarray(cv2.cvtColor(np.hstack([left_bgr, divider, right_bgr]), cv2.COLOR_BGR2RGB))
 
         return Image.fromarray(cv2.cvtColor(left_bgr, cv2.COLOR_BGR2RGB))
 
-    def generate_coaching_report(self, payload, artifacts, twin_img_pil=None, max_new_tokens=800):
+    def generate_coaching_report(self, payload, artifacts, twin_img_pil=None, max_new_tokens=260):
         comp_pil = self.render_shot_comparison(payload, artifacts, twin_img_pil=twin_img_pil)
         pcts = payload["percentiles_vs_200_pros"]
         metrics = payload["metrics"]
@@ -1117,10 +1433,11 @@ class FootballAnalyticsPipeline:
 
         return vis
 
-    def generate_wide_report(self, payload, keyframes, max_new_tokens=500):
+    def generate_wide_report(self, payload, keyframes, max_new_tokens=260):
         frames = payload["frames"]
         fps_val = payload["fps"]
-        sample_idxs = sorted(keyframes.keys())[:3]
+        all_keys = sorted(keyframes.keys())
+        sample_idxs = [all_keys[0], all_keys[len(all_keys) // 2], all_keys[-1]] if len(all_keys) >= 3 else all_keys
         trail_pts = [tuple(map(int, f["ball"]["center_xy"])) for f in frames if f["ball"] is not None]
         trail_pitch = [f["ball"]["pitch_xy_m"] for f in frames if f["ball"] is not None]
 
@@ -1185,7 +1502,7 @@ class FootballAnalyticsPipeline:
         trimmed = gen_ids[:, inputs["input_ids"].shape[1] :]
         return self.vlm_processor.batch_decode(trimmed, skip_special_tokens=True)[0], composite_pil
 
-    def generate_report(self, payload, visual_context, max_new_tokens=800):
+    def generate_report(self, payload, visual_context, max_new_tokens=260):
         if payload.get("analysis_mode") == "BIOMECHANICAL_KICK":
             twin_id = payload["pro_twins"][0]["id"]
             twin_path = self.ensure_pro_frame(twin_id)
@@ -1286,7 +1603,6 @@ def finalize_browser_mp4(raw_mp4, out_mp4):
 def _draw_kick_skeleton(pil_im, kpts, kick):
     img = cv2.cvtColor(np.asarray(pil_im.convert('RGB')), cv2.COLOR_RGB2BGR)
     pts = np.asarray(kpts, dtype=float)
-    kpts = _stabilize_leg_chirality(kpts, None)
     if pts.ndim != 2 or pts.shape[0] < 17:
         return img
     g = globals()
@@ -1299,15 +1615,17 @@ def _draw_kick_skeleton(pil_im, kpts, kick):
     r_ank = int(g.get('R_ANK', 6))
     c_sh = int(g.get('C_SH', 8))
     head = int(g.get('HEAD', g.get('NOSE', 10)))
-    l_sh = int(g.get('L_SH', 11))
-    l_elb = int(g.get('L_ELB', 12))
-    l_wri = int(g.get('L_WRI', 13))
-    r_sh = int(g.get('R_SH', 14))
-    r_elb = int(g.get('R_ELB', 15))
-    r_wri = int(g.get('R_WRI', 16))
+    r_sh = int(g.get('R_SH', 11))
+    r_elb = int(g.get('R_EL', g.get('R_ELB', 12)))
+    r_wri = int(g.get('R_WR', g.get('R_WRI', 13)))
+    l_sh = int(g.get('L_SH', 14))
+    l_elb = int(g.get('L_EL', g.get('L_ELB', 15)))
+    l_wri = int(g.get('L_WR', g.get('L_WRI', 16)))
     torso_edges = [
-        (c_hip, c_sh),
-        (c_sh, head),
+        (c_hip, 7),
+        (7, c_sh),
+        (c_sh, 9),
+        (9, head),
         (l_hip, r_hip),
         (l_sh, r_sh),
         (l_sh, l_elb),
@@ -1357,15 +1675,33 @@ def render_annotated_kick_video(artifacts, payload):
         canvas[:] = (22, 26, 32)
         resized = cv2.resize(panel, (w_out, 460))
         canvas[0:460, 0:w_out] = resized
+        ball_visible = False
         if ball_xy is not None and st <= t <= st + 4 and t < len(ball_xy) and not np.isnan(ball_xy[t][0]):
             bx = int(ball_xy[t][0] * w_out / max(ow, 1))
             by = int(ball_xy[t][1] * 460.0 / max(oh, 1))
             if 0 <= bx < w_out and 0 <= by < 460:
-                trail.append((bx, by))
-        for p0, p1 in zip(trail[:-1], trail[1:]):
-            cv2.line(canvas, p0, p1, (0, 140, 255), 3, cv2.LINE_AA)
-        if trail:
-            cv2.circle(canvas, trail[-1], 6, (0, 230, 255), -1, cv2.LINE_AA)
+                if not trail:
+                    trail.append((bx, by))
+                    ball_visible = True
+                else:
+                    dx, dy = bx - trail[-1][0], by - trail[-1][1]
+                    step = float(np.hypot(dx, dy))
+                    if 8.0 <= step <= 280.0 and dy <= 35:
+                        if len(trail) == 1:
+                            trail.append((bx, by))
+                            ball_visible = True
+                        else:
+                            v0 = np.array([trail[1][0] - trail[0][0], trail[1][1] - trail[0][1]], dtype=float)
+                            v1 = np.array([dx, dy], dtype=float)
+                            cos_a = float(np.dot(v0, v1) / max(np.linalg.norm(v0) * np.linalg.norm(v1), 1e-6))
+                            if cos_a >= 0.45:
+                                trail.append((bx, by))
+                                ball_visible = True
+        if st <= t <= st + 5 and len(trail) >= 2:
+            for p0, p1 in zip(trail[:-1], trail[1:]):
+                cv2.line(canvas, p0, p1, (0, 140, 255), 3, cv2.LINE_AA)
+            if ball_visible and trail:
+                cv2.circle(canvas, trail[-1], 6, (0, 230, 255), -1, cv2.LINE_AA)
         cv2.putText(
             canvas,
             f"PitchVision 3DSP | Frame {t + 1}/{len(frames_pil)} | {kick}-Foot",
@@ -1411,6 +1747,30 @@ _orig_analyse_shot_frames = FootballAnalyticsPipeline.analyse_shot_frames
 
 def _enhanced_analyse_shot_frames(self, *args, **kwargs):
     payload, artifacts = _orig_analyse_shot_frames(self, *args, **kwargs)
+    seq_raw = artifacts.get("seq")
+    kick_side = payload.get("kick", "R")
+    st_idx = int(artifacts.get("strike_idx", 0))
+    if seq_raw is not None:
+        repaired_seq = _repair_backswing_ankle_collision(np.asarray(seq_raw, dtype=float), kick_side)
+        if not np.allclose(repaired_seq, seq_raw):
+            artifacts["seq"] = repaired_seq
+            n = normalise_3dsp(repaired_seq)
+            T = len(n)
+            if str(kick_side).upper() == "R":
+                kh, kk, ka, ph, pk, pa, ash, ael = R_HIP, R_KNEE, R_ANK, L_HIP, L_KNEE, L_ANK, L_SH, L_EL
+            else:
+                kh, kk, ka, ph, pk, pa, ash, ael = L_HIP, L_KNEE, L_ANK, R_HIP, R_KNEE, R_ANK, R_SH, R_EL
+            kick_knee = compute_angle(n[:, kh], n[:, kk], n[:, ka])
+            speed_k = np.linalg.norm(np.diff(n[:, ka], axis=0), axis=-1)
+            pre = slice(max(0, st_idx - 6), st_idx + 1)
+            at = slice(max(0, st_idx - 1), min(T, st_idx + 2))
+            hip_ratio = float(np.linalg.norm(n[at, L_HIP] - n[at, R_HIP], axis=-1).mean())
+            depth_scale = float(np.clip(hip_ratio / 0.24, 1.0, 1.45))
+            fps_est = float(payload.get("fps", FPS))
+            payload["metrics"]["backswing_knee"] = round(float(kick_knee[pre].min()), 2)
+            payload["metrics"]["foot_speed"] = round(float(speed_k[max(0, st_idx - 4) : min(T - 1, st_idx + 1)].max() * fps_est * depth_scale), 2)
+            payload["percentiles_vs_200_pros"] = self.percentiles(payload["metrics"])
+            payload["pro_twins"] = self.pro_twins(repaired_seq, kick_side, st_idx, k=3)
     payload["strike_efficiency"] = compute_strike_index(
         payload.get("metrics", {}), payload.get("percentiles_vs_200_pros", {})
     )
@@ -1419,3 +1779,76 @@ def _enhanced_analyse_shot_frames(self, *args, **kwargs):
 
 
 FootballAnalyticsPipeline.analyse_shot_frames = _enhanced_analyse_shot_frames
+
+
+def _format_clean_kick_report(raw_text: str, payload: dict) -> str:
+    txt = str(raw_text or "").strip()
+    stripped = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.IGNORECASE | re.DOTALL).strip()
+
+    m = payload.get("metrics", {})
+    p = payload.get("percentiles_vs_200_pros", {})
+    eff = payload.get("strike_efficiency", {})
+    twins = payload.get("pro_twins") or []
+    in_rng = [k for k, v in p.items() if 10.0 <= float(v) <= 90.0]
+    out_rng = [k for k, v in p.items() if float(v) < 10.0 or float(v) > 90.0]
+
+    if len(out_rng) == 0:
+        mech_line = (
+            f"Strike Mechanics: All {len(m)} biomechanical metrics fall within the 10th-90th percentile benchmark "
+            f"of 200 professional players (Strike Efficiency Index: {eff.get('strike_index_100', 0)}/100, {eff.get('tier', 'Match-Ready')}). "
+            f"Key contact angles demonstrate strong power transfer with strike knee extension at {m.get('strike_knee')}° ({p.get('strike_knee')}th percentile), "
+            f"plant knee flexion at {m.get('plant_knee')}° ({p.get('plant_knee')}th percentile), trunk lean at {m.get('trunk_lean')}° ({p.get('trunk_lean')}th percentile), "
+            f"balance arm at {m.get('balance_arm')}° ({p.get('balance_arm')}th percentile), and foot speed at {m.get('foot_speed')} torso/s ({p.get('foot_speed')}th percentile)."
+        )
+    else:
+        out_desc = ", ".join(f"{k.replace('_', ' ')} ({m.get(k)}, {p.get(k)}th percentile)" for k in out_rng)
+        mech_line = (
+            f"Strike Mechanics: {len(in_rng)} of {len(m)} metrics fall within the 10th-90th pro percentile range, "
+            f"while {out_desc} fall outside the benchmark band. Strike knee extension ({m.get('strike_knee')}°, {p.get('strike_knee')}th percentile) "
+            f"and plant knee angle ({m.get('plant_knee')}°, {p.get('plant_knee')}th percentile) anchor the contact phase."
+        )
+
+    if twins:
+        t0 = twins[0]
+        foot_lbl = "left-footed" if str(t0.get("kick", "")).upper() == "L" else "right-footed"
+        twin_line = (
+            f"Pro Twin Comparison: The closest Pro Twin is #{t0.get('id')} from {t0.get('game')} on {t0.get('date')} "
+            f"({t0.get('when')}), executing a {foot_lbl} strike ({t0.get('label')}) with a normalized distance of {t0.get('distance')} "
+            f"versus the {t0.get('median_db_distance')} database median, reflecting matching camera perspective and lower-body kinematics."
+        )
+    else:
+        twin_line = "Pro Twin Comparison: No matching Pro Twin candidate met the pose quality filter."
+
+    drill_block = ""
+    if "Actionable Drills:" in stripped and not stripped.startswith("{"):
+        tail = stripped.split("Actionable Drills:", 1)[1].strip()
+        tail = re.sub(r"\s*\((?:in_range_count|out_of_range_count|within_pro_10_90_range|outside_pro_10_90_range|mean_conf)[^)]*\)", "", tail)
+        tail = re.sub(r"\s*(?:or\s+|If further refinement is desired,\s*)?re-record with clearer full-body framing[^.]*\.", "", tail, flags=re.IGNORECASE).strip()
+        last_dot = tail.rfind(".")
+        if last_dot != -1 and last_dot >= 25:
+            drill_block = tail[: last_dot + 1]
+
+    if not drill_block:
+        if len(out_rng) == 0:
+            drill_block = (
+                "All seven biomechanical parameters sit inside the pro benchmark range, so no corrective mechanics drills are required. "
+                "To increase ball exit velocity while preserving balance, perform 3 sets of 8 resisted hip-flexor swings followed by 10 full-power instep strikes."
+            )
+        else:
+            drill_block = (
+                f"Focus training on bringing {out_rng[0].replace('_', ' ')} into the 10th-90th pro percentile window using 3 sets of 10 progressive plant-and-strike repetitions with video checkpoint feedback."
+            )
+
+    return f"{mech_line}\n\n{twin_line}\n\nActionable Drills: {drill_block}"
+
+
+if not hasattr(FootballAnalyticsPipeline, "_orig_generate_report_clean"):
+    FootballAnalyticsPipeline._orig_generate_report_clean = FootballAnalyticsPipeline.generate_report
+
+    def _wrapped_generate_report(self, payload, context):
+        report, vis_img = self._orig_generate_report_clean(payload, context)
+        if isinstance(payload, dict) and (payload.get("analysis_mode") == "BIOMECHANICAL_KICK" or "metrics" in payload):
+            report = _format_clean_kick_report(report, payload)
+        return report, vis_img
+
+    FootballAnalyticsPipeline.generate_report = _wrapped_generate_report

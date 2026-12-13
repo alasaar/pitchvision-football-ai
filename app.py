@@ -558,6 +558,7 @@ def build_demo(pipeline: FootballAnalyticsPipeline | None = None) -> gr.Blocks:
 
 
 def launch_app(pipeline: FootballAnalyticsPipeline | None = None, share: bool = True):
+    gr.close_all()
     demo = build_demo(pipeline)
     launch_kwargs = {"share": share, "debug": False}
     if "css" in inspect.signature(demo.launch).parameters:
