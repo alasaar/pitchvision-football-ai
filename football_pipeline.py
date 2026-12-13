@@ -337,6 +337,8 @@ def _stabilize_leg_chirality(pts: np.ndarray, conf: np.ndarray | None = None) ->
         return out
 
     g = globals()
+    c_hip = int(g.get("C_HIP", 0))
+    c_sh = int(g.get("C_SH", 8))
     l_hip = int(g.get("L_HIP", 1))
     l_knee = int(g.get("L_KNEE", 2))
     l_ank = int(g.get("L_ANK", 3))
@@ -344,18 +346,7 @@ def _stabilize_leg_chirality(pts: np.ndarray, conf: np.ndarray | None = None) ->
     r_knee = int(g.get("R_KNEE", 5))
     r_ank = int(g.get("R_ANK", 6))
 
-    for t in range(1, T - 1):
-        d_prev = float(np.linalg.norm(out[t, l_ank] - out[t - 1, l_ank]) + np.linalg.norm(out[t, r_ank] - out[t - 1, r_ank]))
-        d_next = float(np.linalg.norm(out[t, l_ank] - out[t + 1, l_ank]) + np.linalg.norm(out[t, r_ank] - out[t + 1, r_ank]))
-        d_span = float(np.linalg.norm(out[t + 1, l_ank] - out[t - 1, l_ank]) + np.linalg.norm(out[t + 1, r_ank] - out[t - 1, r_ank]))
-        s_prev = float(np.linalg.norm(out[t, r_ank] - out[t - 1, l_ank]) + np.linalg.norm(out[t, l_ank] - out[t - 1, r_ank]))
-        s_next = float(np.linalg.norm(out[t, r_ank] - out[t + 1, l_ank]) + np.linalg.norm(out[t, l_ank] - out[t + 1, r_ank]))
-        if (d_prev + d_next) > 2.2 * max(d_span, 10.0) and (s_prev + s_next) < 0.72 * (d_prev + d_next):
-            out[t, [l_knee, r_knee]] = out[t, [r_knee, l_knee]]
-            out[t, [l_ank, r_ank]] = out[t, [r_ank, l_ank]]
-            if conf is not None and conf.ndim >= 2 and conf.shape[1] >= 7:
-                conf[t, [l_knee, r_knee]] = conf[t, [r_knee, l_knee]]
-                conf[t, [l_ank, r_ank]] = conf[t, [r_ank, l_ank]]
+    torso_px = max(float(np.median(np.linalg.norm(out[:, c_sh] - out[:, c_hip], axis=-1))), 12.0)
 
     def get_limbs(t_idx, st):
         if st == 0:
@@ -367,39 +358,39 @@ def _stabilize_leg_chirality(pts: np.ndarray, conf: np.ndarray | None = None) ->
 
     for s0 in (0, 1):
         lk0, la0, rk0, ra0 = get_limbs(0, s0)
-        h0 = 0.04 * (np.linalg.norm(lk0 - out[0, l_hip]) + np.linalg.norm(rk0 - out[0, r_hip]))
+        h0 = 0.05 * (np.linalg.norm(lk0 - out[0, l_hip]) + np.linalg.norm(rk0 - out[0, r_hip]))
         for s1 in (0, 1):
             lk1, la1, rk1, ra1 = get_limbs(1, s1)
-            h1 = 0.04 * (np.linalg.norm(lk1 - out[1, l_hip]) + np.linalg.norm(rk1 - out[1, r_hip]))
+            h1 = 0.05 * (np.linalg.norm(lk1 - out[1, l_hip]) + np.linalg.norm(rk1 - out[1, r_hip]))
             v_cost = (
-                1.0 * np.linalg.norm(lk1 - lk0)
-                + 2.2 * np.linalg.norm(la1 - la0)
-                + 1.0 * np.linalg.norm(rk1 - rk0)
-                + 2.2 * np.linalg.norm(ra1 - ra0)
+                1.2 * np.linalg.norm(lk1 - lk0)
+                + 2.8 * np.linalg.norm(la1 - la0)
+                + 1.2 * np.linalg.norm(rk1 - rk0)
+                + 2.8 * np.linalg.norm(ra1 - ra0)
             )
             dp[1, s0, s1] = h0 + h1 + v_cost
 
     for t in range(2, T):
         for s_curr in (0, 1):
             lk2, la2, rk2, ra2 = get_limbs(t, s_curr)
-            hip_term = 0.04 * (np.linalg.norm(lk2 - out[t, l_hip]) + np.linalg.norm(rk2 - out[t, r_hip]))
+            hip_term = 0.05 * (np.linalg.norm(lk2 - out[t, l_hip]) + np.linalg.norm(rk2 - out[t, r_hip]))
             for s_prev in (0, 1):
                 lk1, la1, rk1, ra1 = get_limbs(t - 1, s_prev)
                 vel_cost = (
-                    1.0 * np.linalg.norm(lk2 - lk1)
-                    + 2.2 * np.linalg.norm(la2 - la1)
-                    + 1.0 * np.linalg.norm(rk2 - rk1)
-                    + 2.2 * np.linalg.norm(ra2 - ra1)
+                    1.2 * np.linalg.norm(lk2 - lk1)
+                    + 2.8 * np.linalg.norm(la2 - la1)
+                    + 1.2 * np.linalg.norm(rk2 - rk1)
+                    + 2.8 * np.linalg.norm(ra2 - ra1)
                 )
                 best_val = 1e18
                 best_pp = 0
                 for s_pp in (0, 1):
                     lk0, la0, rk0, ra0 = get_limbs(t - 2, s_pp)
                     acc_cost = (
-                        1.6 * np.linalg.norm((lk2 - lk1) - (lk1 - lk0))
-                        + 3.2 * np.linalg.norm((la2 - la1) - (la1 - la0))
-                        + 1.6 * np.linalg.norm((rk2 - rk1) - (rk1 - rk0))
-                        + 3.2 * np.linalg.norm((ra2 - ra1) - (ra1 - ra0))
+                        2.0 * np.linalg.norm((lk2 - lk1) - (lk1 - lk0))
+                        + 4.5 * np.linalg.norm((la2 - la1) - (la1 - la0))
+                        + 2.0 * np.linalg.norm((rk2 - rk1) - (rk1 - rk0))
+                        + 4.5 * np.linalg.norm((ra2 - ra1) - (ra1 - ra0))
                     )
                     val = dp[t - 1, s_pp, s_prev] + vel_cost + acc_cost + hip_term
                     if val < best_val:
@@ -414,16 +405,70 @@ def _stabilize_leg_chirality(pts: np.ndarray, conf: np.ndarray | None = None) ->
     for t in range(T - 1, 1, -1):
         states[t - 2] = parent[t, states[t - 1], states[t]]
 
-    if float(np.mean(states)) > 0.5:
-        states = 1 - states
-
+    cand_a = out.copy()
+    cand_b = out.copy()
     for t in range(T):
         if states[t] == 1:
+            cand_a[t, [l_knee, r_knee]] = cand_a[t, [r_knee, l_knee]]
+            cand_a[t, [l_ank, r_ank]] = cand_a[t, [r_ank, l_ank]]
+        else:
+            cand_b[t, [l_knee, r_knee]] = cand_b[t, [r_knee, l_knee]]
+            cand_b[t, [l_ank, r_ank]] = cand_b[t, [r_ank, l_ank]]
+
+    def _chirality_score(seq_cand: np.ndarray) -> float:
+        l_disp = np.linalg.norm(np.diff(seq_cand[:, l_ank], axis=0), axis=-1)
+        r_disp = np.linalg.norm(np.diff(seq_cand[:, r_ank], axis=0), axis=-1)
+        peak_l = float(np.max(l_disp))
+        peak_r = float(np.max(r_disp))
+        if peak_l >= peak_r:
+            k_ank, p_ank, k_disp, p_disp = l_ank, r_ank, l_disp, r_disp
+        else:
+            k_ank, p_ank, k_disp, p_disp = r_ank, l_ank, r_disp, l_disp
+        st_f = int(np.argmax(k_disp)) + 1
+        win = slice(max(0, st_f - 4), min(T - 1, st_f + 1))
+        plant_med_speed = float(np.median(p_disp[win])) if win.stop > win.start else float(np.median(p_disp))
+        kick_peak_speed = float(np.max(k_disp[win])) if win.stop > win.start else float(np.max(k_disp))
+        hip_align = float(
+            np.mean(
+                np.linalg.norm(seq_cand[:, l_knee] - seq_cand[:, l_hip], axis=-1)
+                + np.linalg.norm(seq_cand[:, r_knee] - seq_cand[:, r_hip], axis=-1)
+            )
+        )
+        return (kick_peak_speed - 1.8 * plant_med_speed) / torso_px - 0.15 * (hip_align / torso_px)
+
+    use_b = _chirality_score(cand_b) > _chirality_score(cand_a)
+    chosen_states = (1 - states) if use_b else states
+
+    for t in range(T):
+        if chosen_states[t] == 1:
             out[t, [l_knee, r_knee]] = out[t, [r_knee, l_knee]]
             out[t, [l_ank, r_ank]] = out[t, [r_ank, l_ank]]
             if conf is not None and conf.ndim >= 2 and conf.shape[1] >= 7:
                 conf[t, [l_knee, r_knee]] = conf[t, [r_knee, l_knee]]
                 conf[t, [l_ank, r_ank]] = conf[t, [r_ank, l_ank]]
+
+    l_v = np.linalg.norm(np.diff(out[:, l_ank], axis=0), axis=-1)
+    r_v = np.linalg.norm(np.diff(out[:, r_ank], axis=0), axis=-1)
+    if float(np.max(l_v)) >= float(np.max(r_v)):
+        kk, ka, pk, pa = l_knee, l_ank, r_knee, r_ank
+    else:
+        kk, ka, pk, pa = r_knee, r_ank, l_knee, l_ank
+
+    st_est = int(np.argmax(np.linalg.norm(np.diff(out[:, ka], axis=0), axis=-1))) + 1
+    w_lo = max(1, st_est - 5)
+    w_hi = min(T - 1, st_est + 2)
+    if w_hi - w_lo >= 3:
+        plant_anchor = np.median(out[max(0, st_est - 3) : min(T, st_est + 2), pa], axis=0)
+        for t in range(w_lo, w_hi):
+            d_k_plant = float(np.linalg.norm(out[t, ka] - plant_anchor))
+            d_p_plant = float(np.linalg.norm(out[t, pa] - plant_anchor))
+            if d_k_plant < 0.22 * torso_px and d_p_plant > 0.28 * torso_px:
+                out[t, [kk, pk]] = out[t, [pk, kk]]
+                out[t, [ka, pa]] = out[t, [pa, ka]]
+                if conf is not None and conf.ndim >= 2 and conf.shape[1] >= 7:
+                    conf[t, [kk, pk]] = conf[t, [pk, kk]]
+                    conf[t, [ka, pa]] = conf[t, [pa, ka]]
+
     return out
 
 
@@ -480,6 +525,60 @@ def _repair_backswing_ankle_collision(pts: np.ndarray, kick_side: str) -> np.nda
         if nrm > 1e-6:
             out[t, ka] = out[t, kk] + (rel_vec / nrm) * shin_len
     return out
+
+
+def _sanitize_post_impact_ball(ball_xy: np.ndarray, seq: np.ndarray, strike_idx: int) -> np.ndarray:
+    b_clean = np.asarray(ball_xy, dtype=float).copy()
+    T = len(b_clean)
+    if T == 0 or seq is None or len(seq) != T:
+        return b_clean
+    g = globals()
+    c_hip = int(g.get("C_HIP", 0))
+    c_sh = int(g.get("C_SH", 8))
+    l_ank = int(g.get("L_ANK", 3))
+    r_ank = int(g.get("R_ANK", 6))
+    torso_px = max(float(np.median(np.linalg.norm(seq[:, c_sh] - seq[:, c_hip], axis=-1))), 12.0)
+
+    valid_pts = []
+    for t in range(max(0, strike_idx), min(T, strike_idx + 6)):
+        if np.isnan(b_clean[t, 0]) or np.isnan(b_clean[t, 1]):
+            continue
+        p = b_clean[t]
+        if t >= strike_idx + 1:
+            d_l = float(np.linalg.norm(p - seq[t, l_ank]))
+            d_r = float(np.linalg.norm(p - seq[t, r_ank]))
+            if min(d_l, d_r) < 0.30 * torso_px:
+                b_clean[t] = np.nan
+                continue
+        if len(valid_pts) == 0:
+            valid_pts.append((t, p.copy()))
+        elif len(valid_pts) == 1:
+            t0, p0 = valid_pts[0]
+            dt = max(t - t0, 1)
+            step = float(np.linalg.norm(p - p0)) / dt
+            if 0.08 * torso_px <= step <= 1.80 * torso_px:
+                valid_pts.append((t, p.copy()))
+            else:
+                b_clean[t] = np.nan
+        else:
+            t0, p0 = valid_pts[0]
+            t1, p1 = valid_pts[1]
+            ray = p1 - p0
+            ray_n = float(np.linalg.norm(ray))
+            t_last, p_last = valid_pts[-1]
+            cur = p - p_last
+            cur_n = float(np.linalg.norm(cur))
+            dt = max(t - t_last, 1)
+            cos_sim = float(np.dot(ray, cur) / max(ray_n * cur_n, 1e-6))
+            if cos_sim >= 0.82 and 0.08 * torso_px <= (cur_n / dt) <= 1.80 * torso_px:
+                valid_pts.append((t, p.copy()))
+            else:
+                b_clean[t] = np.nan
+
+    for t in range(T):
+        if t < strike_idx or t > strike_idx + 5:
+            b_clean[t] = np.nan
+    return b_clean
 
 
 class FootballAnalyticsPipeline:
@@ -667,18 +766,18 @@ class FootballAnalyticsPipeline:
         crisp_pool = [
             sid
             for sid in base_pool
-            if img_stats[sid][0] >= 120
-            and img_stats[sid][1] >= 165
-            and img_stats[sid][2] >= 180.0
-            and img_stats[sid][3] <= 0.14
+            if img_stats[sid][0] >= 130
+            and img_stats[sid][1] >= 175
+            and img_stats[sid][2] >= 220.0
+            and img_stats[sid][3] <= 0.12
         ]
         if len(crisp_pool) < k:
             crisp_pool = [
                 sid
                 for sid in base_pool
-                if img_stats[sid][0] >= 100
-                and img_stats[sid][1] >= 140
-                and img_stats[sid][2] >= 120.0
+                if img_stats[sid][0] >= 110
+                and img_stats[sid][1] >= 150
+                and img_stats[sid][2] >= 150.0
             ]
         pool = crisp_pool if len(crisp_pool) >= k else base_pool
 
@@ -687,6 +786,7 @@ class FootballAnalyticsPipeline:
         user_prof = _profile_width_ratio(w[st_f])
         u_torso = max(float(np.linalg.norm(w[st_f, C_SH] - w[st_f, C_HIP])), 1e-6)
         u_head_dx = float(w[st_f, head_i, 0] - w[st_f, C_HIP, 0]) / u_torso
+        u_kick_elev = float(w[st_f, L_ANK, 1] - w[st_f, R_ANK, 1]) / u_torso
         r_wr_i = int(globals().get("R_WR", globals().get("R_WRI", 13)))
         l_wr_i = int(globals().get("L_WR", globals().get("L_WRI", 16)))
         u_wri_up = max(
@@ -705,6 +805,8 @@ class FootballAnalyticsPipeline:
             prof_pen = 5.50 * abs(user_prof - _profile_width_ratio(pw[pf]))
             p_torso = max(float(np.linalg.norm(pw[pf, C_SH] - pw[pf, C_HIP])), 1e-6)
             p_head_dx = float(pw[pf, head_i, 0] - pw[pf, C_HIP, 0]) / p_torso
+            p_kick_elev = float(pw[pf, L_ANK, 1] - pw[pf, R_ANK, 1]) / p_torso
+            elev_pen = 6.50 * abs(u_kick_elev - p_kick_elev)
             p_wri_up = max(
                 0.0,
                 float(pw[pf, R_SH, 1] - pw[pf, r_wr_i, 1]) / p_torso,
@@ -715,12 +817,12 @@ class FootballAnalyticsPipeline:
             angle_d = float(np.sqrt(np.mean((((user_angles - pro_angles) / angle_std) ** 2) * angle_w)))
             ww, hh, sharp_var, border_white = img_stats[sid]
             qual_pen = (
-                max(0.0, (140.0 - ww) / 40.0)
-                + max(0.0, (190.0 - hh) / 50.0)
-                + max(0.0, (240.0 - sharp_var) / 140.0)
+                max(0.0, (150.0 - ww) / 40.0)
+                + max(0.0, (200.0 - hh) / 50.0)
+                + max(0.0, (280.0 - sharp_var) / 140.0)
                 + 2.50 * border_white
             )
-            dists[sid] = 0.24 * pose_d + 0.34 * view_d + 0.16 * angle_d + prof_pen + upper_pen + qual_pen
+            dists[sid] = 0.24 * pose_d + 0.34 * view_d + 0.16 * angle_d + prof_pen + elev_pen + upper_pen + qual_pen
 
         ranked = sorted(dists.items(), key=lambda x: x[1])
         med_dist = float(np.median(list(dists.values())))
@@ -729,9 +831,11 @@ class FootballAnalyticsPipeline:
             game, date, when = self.pro_info(sid)
             ratio = d / (med_dist + 1e-8)
             closeness = "very similar" if ratio < 0.5 else "similar" if ratio < 0.75 else "loosely similar"
+            sim_pct = round(float(np.clip(100.0 * np.exp(-0.32 * ratio), 45.0, 98.0)), 1)
             results.append(
                 {
                     "id": sid,
+                    "similarity_pct": sim_pct,
                     "distance": round(d, 4),
                     "median_db_distance": round(med_dist, 4),
                     "closeness": closeness,
@@ -1774,6 +1878,12 @@ def _enhanced_analyse_shot_frames(self, *args, **kwargs):
     payload["strike_efficiency"] = compute_strike_index(
         payload.get("metrics", {}), payload.get("percentiles_vs_200_pros", {})
     )
+    if artifacts.get("seq") is not None:
+        st_i = int(artifacts.get("strike_idx", 0))
+        if artifacts.get("ball_xy") is not None:
+            artifacts["ball_xy"] = _sanitize_post_impact_ball(artifacts["ball_xy"], artifacts["seq"], st_i)
+        if artifacts.get("ball_full_xy") is not None:
+            artifacts["ball_full_xy"] = _sanitize_post_impact_ball(artifacts["ball_full_xy"], artifacts["seq"], st_i)
     artifacts["replay_video_path"] = render_annotated_kick_video(artifacts, payload)
     return payload, artifacts
 
@@ -1782,64 +1892,55 @@ FootballAnalyticsPipeline.analyse_shot_frames = _enhanced_analyse_shot_frames
 
 
 def _format_clean_kick_report(raw_text: str, payload: dict) -> str:
-    txt = str(raw_text or "").strip()
-    stripped = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.IGNORECASE | re.DOTALL).strip()
-
     m = payload.get("metrics", {})
     p = payload.get("percentiles_vs_200_pros", {})
     eff = payload.get("strike_efficiency", {})
     twins = payload.get("pro_twins") or []
-    in_rng = [k for k, v in p.items() if 10.0 <= float(v) <= 90.0]
-    out_rng = [k for k, v in p.items() if float(v) < 10.0 or float(v) > 90.0]
+    kick_word = "left" if str(payload.get("kick", "R")).upper() == "L" else "right"
+    ball_mps = payload.get("ball_launch_speed_mps")
+    speed_note = f" launching the ball at {round(float(ball_mps) * 3.6, 1)} km/h ({ball_mps} m/s)" if ball_mps else ""
 
-    if len(out_rng) == 0:
-        mech_line = (
-            f"Strike Mechanics: All {len(m)} biomechanical metrics fall within the 10th-90th percentile benchmark "
-            f"of 200 professional players (Strike Efficiency Index: {eff.get('strike_index_100', 0)}/100, {eff.get('tier', 'Match-Ready')}). "
-            f"Key contact angles demonstrate strong power transfer with strike knee extension at {m.get('strike_knee')}° ({p.get('strike_knee')}th percentile), "
-            f"plant knee flexion at {m.get('plant_knee')}° ({p.get('plant_knee')}th percentile), trunk lean at {m.get('trunk_lean')}° ({p.get('trunk_lean')}th percentile), "
-            f"balance arm at {m.get('balance_arm')}° ({p.get('balance_arm')}th percentile), and foot speed at {m.get('foot_speed')} torso/s ({p.get('foot_speed')}th percentile)."
-        )
+    lean_deg = float(m.get("trunk_lean", 15.0))
+    if lean_deg < 10.0:
+        posture_tip = "Your upper body stayed upright over the ball, keeping your shot low and controlled."
+    elif lean_deg <= 24.0:
+        posture_tip = "Your torso lean is well balanced, giving you clean power without lifting the ball over the bar."
     else:
-        out_desc = ", ".join(f"{k.replace('_', ' ')} ({m.get(k)}, {p.get(k)}th percentile)" for k in out_rng)
-        mech_line = (
-            f"Strike Mechanics: {len(in_rng)} of {len(m)} metrics fall within the 10th-90th pro percentile range, "
-            f"while {out_desc} fall outside the benchmark band. Strike knee extension ({m.get('strike_knee')}°, {p.get('strike_knee')}th percentile) "
-            f"and plant knee angle ({m.get('plant_knee')}°, {p.get('plant_knee')}th percentile) anchor the contact phase."
-        )
+        posture_tip = "You leaned back slightly at contact; keeping your chest a touch more over the ball will keep shots lower."
+
+    knee_deg = float(m.get("strike_knee", 155.0))
+    if knee_deg >= 150.0:
+        follow_tip = "Your kicking leg snapped through cleanly at contact for solid power transfer."
+    else:
+        follow_tip = "Extending your kicking knee slightly more through contact will add extra whip and ball speed."
+
+    mech_line = (
+        f"What You Did Well: You struck the ball cleanly with your {kick_word} foot{speed_note}, "
+        f"earning a Technique Score of {eff.get('strike_index_100', 0)}/100 ({eff.get('tier', 'Match-Ready')}). "
+        f"{posture_tip} {follow_tip}"
+    )
 
     if twins:
         t0 = twins[0]
-        foot_lbl = "left-footed" if str(t0.get("kick", "")).upper() == "L" else "right-footed"
         twin_line = (
-            f"Pro Twin Comparison: The closest Pro Twin is #{t0.get('id')} from {t0.get('game')} on {t0.get('date')} "
-            f"({t0.get('when')}), executing a {foot_lbl} strike ({t0.get('label')}) with a normalized distance of {t0.get('distance')} "
-            f"versus the {t0.get('median_db_distance')} database median, reflecting matching camera perspective and lower-body kinematics."
+            f"Pro Player Match: Your kicking form is a {t0.get('similarity_pct', 82.0)}% match to "
+            f"Pro Shot #{t0.get('id')} ({t0.get('game')}, {t0.get('date')}), which uses a similar {kick_word}-footed plant and follow-through."
         )
     else:
-        twin_line = "Pro Twin Comparison: No matching Pro Twin candidate met the pose quality filter."
+        twin_line = "Pro Player Match: No reference shot matched your camera angle closely enough."
 
-    drill_block = ""
-    if "Actionable Drills:" in stripped and not stripped.startswith("{"):
-        tail = stripped.split("Actionable Drills:", 1)[1].strip()
-        tail = re.sub(r"\s*\((?:in_range_count|out_of_range_count|within_pro_10_90_range|outside_pro_10_90_range|mean_conf)[^)]*\)", "", tail)
-        tail = re.sub(r"\s*(?:or\s+|If further refinement is desired,\s*)?re-record with clearer full-body framing[^.]*\.", "", tail, flags=re.IGNORECASE).strip()
-        last_dot = tail.rfind(".")
-        if last_dot != -1 and last_dot >= 25:
-            drill_block = tail[: last_dot + 1]
-
-    if not drill_block:
-        if len(out_rng) == 0:
-            drill_block = (
-                "All seven biomechanical parameters sit inside the pro benchmark range, so no corrective mechanics drills are required. "
-                "To increase ball exit velocity while preserving balance, perform 3 sets of 8 resisted hip-flexor swings followed by 10 full-power instep strikes."
-            )
-        else:
-            drill_block = (
-                f"Focus training on bringing {out_rng[0].replace('_', ' ')} into the 10th-90th pro percentile window using 3 sets of 10 progressive plant-and-strike repetitions with video checkpoint feedback."
-            )
-
-    return f"{mech_line}\n\n{twin_line}\n\nActionable Drills: {drill_block}"
+    weakest = min(p.items(), key=lambda kv: float(kv[1]))[0] if p else "foot_speed"
+    drill_map = {
+        "foot_speed": "To add extra shot power, take a slightly more explosive last step with your plant foot and whip your lower leg faster through the ball (3 sets of 8 strikes).",
+        "strike_knee": "Focus on locking your ankle and extending through the ball toward the target instead of stopping your swing short (3 sets of 10 follow-through strikes).",
+        "plant_knee": "Bend your standing knee slightly more as you plant beside the ball so your hips can rotate freely into the shot (3 sets of 8 plant-and-strike reps).",
+        "trunk_lean": "Keep your head steady and chest slightly over the ball at impact to prevent shots from rising high (3 sets of 10 low-driven shots).",
+        "balance_arm": "Open your non-kicking arm wide as you plant to stabilize your upper body through contact (3 sets of 8 balanced strikes).",
+        "stance": "Plant your standing foot roughly one boot-width beside the ball rather than too close or too far behind it (3 sets of 10 setup reps).",
+        "backswing_knee": "Bring your heel closer toward your glutes during the backswing to load more elastic power before striking (3 sets of 8 loaded swings).",
+    }
+    drill_line = f"Next Training Focus: {drill_map.get(weakest, drill_map['foot_speed'])}"
+    return f"{mech_line}\n\n{twin_line}\n\n{drill_line}"
 
 
 if not hasattr(FootballAnalyticsPipeline, "_orig_generate_report_clean"):
