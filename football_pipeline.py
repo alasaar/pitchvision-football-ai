@@ -1831,10 +1831,17 @@ class FootballAnalyticsPipeline:
         twins = (payload.get("pro_twins") or [])[:3]
         if not twins:
             return []
+
+        class _SkipVLM:
+            device = torch.device("cpu")
+
+            def generate(self, *args, **kwargs):
+                return kwargs["input_ids"]
+
         gallery_items = []
         orig_vlm = getattr(self, "vlm_model", None)
         try:
-            self.vlm_model = None
+            self.vlm_model = _SkipVLM()
             for rank_i, tw in enumerate(twins, start=1):
                 sub_payload = dict(payload)
                 sub_payload["pro_twins"] = [tw]
