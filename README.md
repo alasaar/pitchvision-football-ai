@@ -108,7 +108,9 @@ Extracted measurements are ranked against empirical cumulative distributions com
 * **Pitch Coordinate Mapping:** Projects tracked Home and Away player bounding-box footpoints onto a canonical 105 m x 68 m (7,140 sq.m) pitch plane using RANSAC planar homography and unsupervised jersey RGB clustering.
 * **Spatial Partitioning:** Discretizes the pitch into a 105 x 68 uniform grid (1 sq.m per cell) and assigns each grid cell to the nearest tracked player via Euclidean Voronoi tessellation:
 
-$$R_i = \left\{ \mathbf{g} \in [0, 105] \times [0, 68] \;\middle|\; \|\mathbf{g} - \mathbf{p}_i\|_2^2 \le \|\mathbf{g} - \mathbf{p}_j\|_2^2,\; \forall j \neq i \right\}$$
+$$
+R_i = \left\lbrace \mathbf{g} \in [0, 105] \times [0, 68] \quad \middle| \quad \lVert \mathbf{g} - \mathbf{p}_i \rVert_2^2 \le \lVert \mathbf{g} - \mathbf{p}_j \rVert_2^2, \quad \forall j \neq i \right\rbrace
+$$
 
 * **Tactical KPIs:** Aggregates team pitch control share (%), team shape compactness (m), peak off-ball sprint velocity (km/h), and projected 90-minute work rate (km).
 
