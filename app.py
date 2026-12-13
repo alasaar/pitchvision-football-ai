@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 from PIL import Image
 
-from football_pipeline import FootballAnalyticsPipeline, generate_tactical_demo_frames
+from football_pipeline import FootballAnalyticsPipeline, enable_pipeline_speedups, generate_tactical_demo_frames
 import player_tracker
 
 
@@ -173,11 +173,13 @@ def _extract_video_frames(video_path: str, max_frames: int = 48) -> list[Image.I
     frames = []
     idx = 0
     while True:
-        ok, bgr = cap.read()
+        ok = cap.grab()
         if not ok:
             break
         if indices is None or idx in indices:
-            frames.append(Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)))
+            ok_ret, bgr = cap.retrieve()
+            if ok_ret and bgr is not None:
+                frames.append(Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)))
         idx += 1
     cap.release()
     if len(frames) < 8:
@@ -513,7 +515,7 @@ def build_demo(pipe: FootballAnalyticsPipeline):
     def _execute_clip(frames: list[Image.Image], label_tag: str, player_name: str, skill_mode: str, scope: str):
         payload, artifacts = pipe.analyse_shot_frames(frames, player=label_tag)
         report_text, vis_img = pipe.generate_report(payload, artifacts)
-        twins_gallery = pipe.render_top3_twin_gallery(payload, artifacts)
+        twins_gallery = pipe.render_top3_twin_gallery(payload, artifacts, primary_pair_img=vis_img)
         adj_score, _ = _compute_skill_adjusted_score(payload, skill_mode)
         player_tracker.log_session(
             payload,
@@ -821,6 +823,7 @@ def build_demo(pipe: FootballAnalyticsPipeline):
 def launch_app(pipeline: FootballAnalyticsPipeline | None = None, share: bool = True):
     gr.close_all()
     pipe = pipeline if pipeline is not None else FootballAnalyticsPipeline()
+    enable_pipeline_speedups(pipe)
     demo = build_demo(pipe)
     demo.launch(share=share, theme=gr.themes.Soft(), css=CUSTOM_CSS)
     return demo

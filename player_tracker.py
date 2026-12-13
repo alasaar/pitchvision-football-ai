@@ -185,7 +185,7 @@ def compute_weak_foot_summary(df: pd.DataFrame) -> dict:
 
 
 def render_progression_chart(df: pd.DataFrame) -> Image.Image:
-    fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.0), dpi=130)
+    fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.0), dpi=110)
     fig.patch.set_facecolor("#0b1120")
     for ax in axes:
         ax.set_facecolor("#0f172a")

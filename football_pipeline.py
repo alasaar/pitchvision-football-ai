@@ -1827,7 +1827,12 @@ class FootballAnalyticsPipeline:
         )
         return tactical_payload, radar_img, tactical_report
 
-    def render_top3_twin_gallery(self, payload: dict, artifacts: dict) -> list[tuple[Image.Image, str]]:
+    def render_top3_twin_gallery(
+        self,
+        payload: dict,
+        artifacts: dict,
+        primary_pair_img: Image.Image | None = None,
+    ) -> list[tuple[Image.Image, str]]:
         twins = (payload.get("pro_twins") or [])[:3]
         if not twins:
             return []
@@ -1843,9 +1848,12 @@ class FootballAnalyticsPipeline:
         try:
             self.vlm_model = _SkipVLM()
             for rank_i, tw in enumerate(twins, start=1):
-                sub_payload = dict(payload)
-                sub_payload["pro_twins"] = [tw]
-                _, pair_img = self.generate_report(sub_payload, artifacts)
+                if rank_i == 1 and primary_pair_img is not None:
+                    pair_img = primary_pair_img
+                else:
+                    sub_payload = dict(payload)
+                    sub_payload["pro_twins"] = [tw]
+                    _, pair_img = self.generate_report(sub_payload, artifacts)
                 if pair_img is not None:
                     pw, ph = pair_img.size
                     twin_crop = pair_img.crop((pw // 2, 0, pw, ph))
@@ -2494,3 +2502,74 @@ def _render_voronoi_tactical_radar(home_pts_m: np.ndarray, away_pts_m: np.ndarra
         cv2.circle(radar, (bx, by), 7, (15, 23, 42), 2, cv2.LINE_AA)
 
     return Image.fromarray(radar)
+
+class _FastVLMProcessorProxy:
+    def __init__(self, processor, max_side: int = 640):
+        self._processor = processor
+        self._max_side = max_side
+
+    def _shrink_pil(self, im):
+        if not isinstance(im, Image.Image):
+            return im
+        w, h = im.size
+        longest = max(w, h)
+        if longest <= self._max_side:
+            return im
+        scale = self._max_side / float(longest)
+        return im.resize((max(1, int(round(w * scale))), max(1, int(round(h * scale)))), Image.BILINEAR)
+
+    def __call__(self, *args, **kwargs):
+        if "images" in kwargs and kwargs["images"] is not None:
+            imgs = kwargs["images"]
+            if isinstance(imgs, (list, tuple)):
+                kwargs["images"] = [self._shrink_pil(x) for x in imgs]
+            else:
+                kwargs["images"] = self._shrink_pil(imgs)
+        return self._processor(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._processor, name)
+
+
+def enable_pipeline_speedups(pipe_obj) -> None:
+    if torch.cuda.is_available():
+        torch.backends.cudnn.benchmark = True
+        try:
+            torch.set_float32_matmul_precision("high")
+        except Exception:
+            pass
+
+    proc = getattr(pipe_obj, "vlm_processor", None)
+    if proc is not None and not isinstance(proc, _FastVLMProcessorProxy):
+        pipe_obj.vlm_processor = _FastVLMProcessorProxy(proc, max_side=640)
+
+    vlm = getattr(pipe_obj, "vlm_model", None)
+    if vlm is not None and hasattr(vlm, "generate") and not getattr(vlm, "_pv_gen_capped", False):
+        orig_generate = vlm.generate
+
+        def _capped_generate(*args, **kwargs):
+            if "max_new_tokens" in kwargs and kwargs["max_new_tokens"] is not None:
+                kwargs["max_new_tokens"] = min(int(kwargs["max_new_tokens"]), 165)
+            return orig_generate(*args, **kwargs)
+
+        vlm.generate = _capped_generate
+        vlm._pv_gen_capped = True
+
+    if not getattr(pipe_obj, "_pv_speed_v2", False):
+        base_analyse = type(pipe_obj).analyse_shot_frames
+        base_report = type(pipe_obj).generate_report
+
+        def _fast_analyse(frames, *args, **kwargs):
+            with torch.inference_mode():
+                if torch.cuda.is_available():
+                    with torch.amp.autocast("cuda", dtype=torch.float16):
+                        return base_analyse(pipe_obj, frames, *args, **kwargs)
+                return base_analyse(pipe_obj, frames, *args, **kwargs)
+
+        def _fast_report(payload, visual_context):
+            with torch.inference_mode():
+                return base_report(pipe_obj, payload, visual_context)
+
+        pipe_obj.analyse_shot_frames = _fast_analyse
+        pipe_obj.generate_report = _fast_report
+        pipe_obj._pv_speed_v2 = True
